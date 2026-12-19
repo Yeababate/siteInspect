@@ -1,0 +1,11 @@
+/bin/
+/uploads/*
+!/uploads/.gitkeep
+*.db
+.env
+*.log
+
+/data/
+*.db-journal
+*.db-wal
+*.db-shm

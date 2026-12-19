@@ -1,0 +1,150 @@
+package middleware
+
+import (
+	"context"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"mime"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+)
+
+type tokenKey struct{}
+
+func Token(r *http.Request) string { token, _ := r.Context().Value(tokenKey{}).(string); return token }
+
+// Security is constructed once; its CSRF signing key rotates on server restart.
+// All requests pass host checks, authentication (when enabled), browser security
+// headers and logging. POSTs also pass origin, size, rate and CSRF checks.
+func Security(next http.Handler, origin, username, password string) http.Handler {
+	key := make([]byte, 32)
+	if _, err := rand.Read(key); err != nil {
+		panic("unable to initialize CSRF signing key")
+	}
+	secure := strings.HasPrefix(origin, "https://")
+	host := strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
+	cookieName := "siteinspect_csrf"
+	if secure {
+		cookieName = "__Host-siteinspect_csrf"
+	}
+	sign := func(value string) string {
+		mac := hmac.New(sha256.New, key)
+		mac.Write([]byte(value))
+		return hex.EncodeToString(mac.Sum(nil))
+	}
+	valid := func(token string) bool {
+		parts := strings.Split(token, ".")
+		if len(parts) != 2 || len(parts[0]) != 64 {
+			return false
+		}
+		if _, err := hex.DecodeString(parts[0]); err != nil {
+			return false
+		}
+		return hmac.Equal([]byte(parts[1]), []byte(sign(parts[0])))
+	}
+	var mu sync.Mutex
+	tokens, last := float64(20), time.Now()
+	allowWrite := func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		now := time.Now()
+		tokens += now.Sub(last).Seconds() // One write per second, burst of 20.
+		if tokens > 20 {
+			tokens = 20
+		}
+		last = now
+		if tokens < 1 {
+			return false
+		}
+		tokens--
+		return true
+	}
+	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != host {
+			http.Error(w, "Invalid host", http.StatusBadRequest)
+			return
+		}
+		if password != "" {
+			user, pass, ok := r.BasicAuth()
+			userHash, passHash := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(pass))
+			expectedUser, expectedPass := sha256.Sum256([]byte(username)), sha256.Sum256([]byte(password))
+			userOK := subtle.ConstantTimeCompare(userHash[:], expectedUser[:])
+			passOK := subtle.ConstantTimeCompare(passHash[:], expectedPass[:])
+			if !ok || userOK&passOK != 1 {
+				w.Header().Set("WWW-Authenticate", `Basic realm="SiteInspect", charset="UTF-8"`)
+				http.Error(w, "Authentication required", http.StatusUnauthorized)
+				return
+			}
+		}
+		token := ""
+		if cookie, err := r.Cookie(cookieName); err == nil && valid(cookie.Value) {
+			token = cookie.Value
+		}
+		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
+			if !allowWrite() {
+				w.Header().Set("Retry-After", "1")
+				http.Error(w, "Too many requests", http.StatusTooManyRequests)
+				return
+			}
+			// Reject origins that differ even by scheme or port, and browsers reporting cross-site requests.
+			if value := r.Header.Get("Origin"); value != "" && value != origin {
+				http.Error(w, "Invalid origin", http.StatusForbidden)
+				return
+			}
+			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
+				http.Error(w, "Cross-site request rejected", http.StatusForbidden)
+				return
+			}
+			contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+			if err != nil || contentType != "application/x-www-form-urlencoded" {
+				http.Error(w, "Unsupported content type", http.StatusUnsupportedMediaType)
+				return
+			}
+			r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+			if err := r.ParseForm(); err != nil {
+				var tooLarge *http.MaxBytesError
+				if errors.As(err, &tooLarge) {
+					http.Error(w, "Form is too large", http.StatusRequestEntityTooLarge)
+				} else {
+					http.Error(w, "Invalid form", http.StatusBadRequest)
+				}
+				return
+			}
+			if token == "" || !hmac.Equal([]byte(token), []byte(r.PostForm.Get("csrf_token"))) {
+				http.Error(w, "Form expired. Reload the page and try again.", http.StatusForbidden)
+				return
+			}
+		} else if token == "" {
+			random := make([]byte, 32)
+			if _, err := rand.Read(random); err != nil {
+				http.Error(w, "Unable to initialize form", http.StatusInternalServerError)
+				return
+			}
+			value := hex.EncodeToString(random)
+			token = value + "." + sign(value)
+			http.SetCookie(w, &http.Cookie{Name: cookieName, Value: token, Path: "/", Secure: secure, HttpOnly: true, SameSite: http.SameSiteStrictMode})
+		}
+		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
+	})
+	headers := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("X-Frame-Options", "DENY")
+		// Keep same-origin form POSTs from acquiring an opaque (null) Origin.
+		// Referrers are still omitted entirely for cross-origin destinations.
+		w.Header().Set("Referrer-Policy", "same-origin")
+		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+		w.Header().Set("Cache-Control", "no-store")
+		if secure {
+			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
+		}
+		protected.ServeHTTP(w, r)
+	})
+	return RequestLog(headers)
+}

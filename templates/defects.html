@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Defect register — SiteInspect</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+  </head>
+  <body>
+    <header class="nav wrap">
+      <a class="brand" href="/">
+        SiteInspect
+      </a>
+      <a href="/">Back to overview ↗</a>
+    </header>
+    <main class="wrap register">
+      <h1>Defect register</h1>
+      <section class="report" aria-labelledby="report-heading">
+        <h2 id="report-heading">Report a defect</h2>
+        <p class="note">New observations start with Open status.</p>
+        {{if .Error}}
+        <p class="form-error" role="alert">{{.Error}}</p>
+        {{end}}
+        <form method="post" action="/defects">
+          <input type="hidden" name="csrf_token" value="{{.CSRF}}">
+          <div class="form-grid">
+            <div class="field">
+              <label for="title">Observation</label>
+              <input id="title" name="title" value="{{.Values.Title}}" maxlength="160" placeholder="e.g. Seal window frame" required>
+            </div>
+            <div class="field">
+              <label for="location">Location</label>
+              <input id="location" name="location" value="{{.Values.Location}}" maxlength="160" placeholder="e.g. Level 02, east wing" required>
+            </div>
+            <div class="field">
+              <label for="priority">Priority</label>
+              <select id="priority" name="priority" required>
+                <option value="Low" {{if eq .Values.Priority "Low"}}selected{{end}}>Low</option>
+                <option value="Medium" {{if eq .Values.Priority "Medium"}}selected{{end}}>Medium</option>
+                <option value="High" {{if eq .Values.Priority "High"}}selected{{end}}>High</option>
+              </select>
+            </div>
+          </div>
+          <button class="button" type="submit">Save defect <span aria-hidden="true">→</span></button>
+        </form>
+      </section>
+      <p class="note">Latest 200 observations · Saved to this installation.</p>
+      <div class="table-container">
+        <table>
+          <caption class="sr-only">Recorded site defects</caption>
+          <thead>
+            <tr>
+              <th scope="col">Reference</th>
+              <th scope="col">Observation</th>
+              <th scope="col">Location</th>
+              <th scope="col">Priority</th>
+              <th scope="col">Status</th>
+            </tr>
+          </thead>
+          <tbody>
+            {{range .Defects}}
+            <tr>
+              <td class="reference">#{{printf "%03d" .ID}}</td>
+              <td><b>{{.Title}}</b></td>
+              <td>{{.Location}}</td>
+              <td><span class="badge">{{.Priority}}</span></td>
+              <td>{{.Status}}</td>
+            </tr>
+            {{else}}
+            <tr>
+              <td colspan="5">No defects yet. Report your first observation above.</td>
+            </tr>
+            {{end}}
+          </tbody>
+        </table>
+      </div>
+    </main>
+    <footer class="wrap">
+      SiteInspect
+    </footer>
+  </body>
+</html>

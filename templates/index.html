@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Overview — SiteInspect</title>
+    <link rel="stylesheet" href="/static/css/style.css">
+  </head>
+  <body>
+    <header class="nav wrap">
+      <a class="brand" href="/" aria-label="SiteInspect home">SiteInspect</a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="/" aria-current="page">Overview</a>
+        <a href="/defects">Defect register</a>
+      </nav>
+    </header>
+    <main class="wrap dashboard">
+      <div class="dashboard-heading">
+        <div>
+          <h1>Overview</h1>
+          <p class="intro">Your site observations at a glance.</p>
+        </div>
+        <a class="button" href="/defects#report-heading">
+          <span aria-hidden="true">+</span> Report defect
+        </a>
+      </div>
+      <section class="overview-stats" aria-label="Defect summary">
+        <div class="stat-card">
+          <span>Total defects</span>
+          <strong>{{.Summary.Total}}</strong>
+        </div>
+        <div class="stat-card">
+          <span>Open</span>
+          <strong>{{.Summary.Open}}</strong>
+        </div>
+        <div class="stat-card">
+          <span>In progress</span>
+          <strong>{{.Summary.InProgress}}</strong>
+        </div>
+        <div class="stat-card">
+          <span>Resolved</span>
+          <strong>{{.Summary.Resolved}}</strong>
+        </div>
+      </section>
+      <section class="recent-panel" aria-labelledby="recent-heading">
+        <div class="panel-heading">
+          <h2 id="recent-heading">Recent observations</h2>
+          <a href="/defects">View register <span aria-hidden="true">→</span></a>
+        </div>
+        {{if .Recent}}
+        <ul class="recent-list">
+          {{range .Recent}}
+          <li>
+            <div class="observation-copy">
+              <span class="reference">#{{printf "%03d" .ID}}</span>
+              <h3>{{.Title}}</h3>
+              <p>{{.Location}}</p>
+            </div>
+            <div class="observation-meta">
+              <span class="badge">{{.Priority}} priority</span>
+              <span class="status-label">{{.Status}}</span>
+            </div>
+          </li>
+          {{end}}
+        </ul>
+        {{else}}
+        <div class="empty-overview">
+          <h3>No observations yet</h3>
+          <p>Report a defect with its location and priority to start your register.</p>
+          <a href="/defects#report-heading">Report your first defect →</a>
+        </div>
+        {{end}}
+      </section>
+      <p class="overview-note">Showing your latest five observations. Open the register to review all recent defects.</p>
+    </main>
+    <footer class="wrap">SiteInspect</footer>
+  </body>
+</html>
