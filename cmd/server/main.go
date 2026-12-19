@@ -40,7 +40,8 @@ func run() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer repo.Close()
-	pages, err := handler.New(service.New(repo), "templates")
+	defects := service.New(repo)
+	pages, err := handler.New(defects, "templates")
 	if err != nil {
 		return fmt.Errorf("load templates: %w", err)
 	}
@@ -48,9 +49,13 @@ func run() error {
 	mux.HandleFunc("GET /{$}", pages.Home)
 	mux.HandleFunc("GET /defects", pages.Defects)
 	mux.HandleFunc("POST /defects", pages.CreateDefect)
+	handler.NewAPI(defects).RegisterRoutes(mux)
 	// Explicit assets avoid directory listings and unintended file exposure.
 	mux.HandleFunc("GET /static/css/style.css", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "static/css/style.css")
+	})
+	mux.HandleFunc("GET /static/js/app.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/app.js")
 	})
 	server := &http.Server{
 		Addr:              addr,

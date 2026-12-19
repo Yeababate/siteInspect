@@ -7,6 +7,7 @@ import (
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"mime"
 	"net/http"
@@ -18,6 +19,25 @@ import (
 type tokenKey struct{}
 
 func Token(r *http.Request) string { token, _ := r.Context().Value(tokenKey{}).(string); return token }
+
+func isAPIPath(path string) bool {
+	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
+	if isAPIPath(r.URL.Path) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.WriteHeader(status)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error": map[string]string{
+				"code":    code,
+				"message": message,
+			},
+		})
+		return
+	}
+	http.Error(w, message, status)
+}
 
 // Security is constructed once; its CSRF signing key rotates on server restart.
 // All requests pass host checks, authentication (when enabled), browser security
@@ -67,7 +87,7 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 	}
 	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
-			http.Error(w, "Invalid host", http.StatusBadRequest)
+			writeError(w, r, http.StatusBadRequest, "bad_request", "Invalid host")
 			return
 		}
 		if password != "" {
@@ -78,7 +98,7 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 			passOK := subtle.ConstantTimeCompare(passHash[:], expectedPass[:])
 			if !ok || userOK&passOK != 1 {
 				w.Header().Set("WWW-Authenticate", `Basic realm="SiteInspect", charset="UTF-8"`)
-				http.Error(w, "Authentication required", http.StatusUnauthorized)
+				writeError(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required")
 				return
 			}
 		}
@@ -89,41 +109,56 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
 			if !allowWrite() {
 				w.Header().Set("Retry-After", "1")
-				http.Error(w, "Too many requests", http.StatusTooManyRequests)
+				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "Too many requests")
 				return
 			}
 			// Reject origins that differ even by scheme or port, and browsers reporting cross-site requests.
 			if value := r.Header.Get("Origin"); value != "" && value != origin {
-				http.Error(w, "Invalid origin", http.StatusForbidden)
+				writeError(w, r, http.StatusForbidden, "forbidden", "Invalid origin")
 				return
 			}
 			if r.Header.Get("Sec-Fetch-Site") == "cross-site" {
-				http.Error(w, "Cross-site request rejected", http.StatusForbidden)
+				writeError(w, r, http.StatusForbidden, "forbidden", "Cross-site request rejected")
 				return
 			}
-			contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-			if err != nil || contentType != "application/x-www-form-urlencoded" {
-				http.Error(w, "Unsupported content type", http.StatusUnsupportedMediaType)
-				return
-			}
-			r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
-			if err := r.ParseForm(); err != nil {
-				var tooLarge *http.MaxBytesError
-				if errors.As(err, &tooLarge) {
-					http.Error(w, "Form is too large", http.StatusRequestEntityTooLarge)
-				} else {
-					http.Error(w, "Invalid form", http.StatusBadRequest)
+			if isAPIPath(r.URL.Path) {
+				if token == "" || !hmac.Equal([]byte(token), []byte(r.Header.Get("X-CSRF-Token"))) {
+					writeError(w, r, http.StatusForbidden, "forbidden", "Invalid or missing CSRF token")
+					return
 				}
-				return
-			}
-			if token == "" || !hmac.Equal([]byte(token), []byte(r.PostForm.Get("csrf_token"))) {
-				http.Error(w, "Form expired. Reload the page and try again.", http.StatusForbidden)
-				return
+				if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
+					contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+					if err != nil || contentType != "application/json" {
+						writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+						return
+					}
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+			} else {
+				contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+				if err != nil || contentType != "application/x-www-form-urlencoded" {
+					http.Error(w, "Unsupported content type", http.StatusUnsupportedMediaType)
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
+				if err := r.ParseForm(); err != nil {
+					var tooLarge *http.MaxBytesError
+					if errors.As(err, &tooLarge) {
+						http.Error(w, "Form is too large", http.StatusRequestEntityTooLarge)
+					} else {
+						http.Error(w, "Invalid form", http.StatusBadRequest)
+					}
+					return
+				}
+				if token == "" || !hmac.Equal([]byte(token), []byte(r.PostForm.Get("csrf_token"))) {
+					http.Error(w, "Form expired. Reload the page and try again.", http.StatusForbidden)
+					return
+				}
 			}
 		} else if token == "" {
 			random := make([]byte, 32)
 			if _, err := rand.Read(random); err != nil {
-				http.Error(w, "Unable to initialize form", http.StatusInternalServerError)
+				writeError(w, r, http.StatusInternalServerError, "internal_error", "Unable to initialize form")
 				return
 			}
 			value := hex.EncodeToString(random)
@@ -133,7 +168,7 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
 	})
 	headers := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; style-src 'self'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		// Keep same-origin form POSTs from acquiring an opaque (null) Origin.
