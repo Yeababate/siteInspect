@@ -43,6 +43,14 @@
           <span>Resolved</span>
           <strong>{{.Summary.Resolved}}</strong>
         </div>
+        <div class="stat-card{{if gt .Summary.HighOpen 0}} stat-card-warn{{end}}">
+          <span>High priority open</span>
+          <strong>{{.Summary.HighOpen}}</strong>
+        </div>
+        <div class="stat-card{{if gt .Summary.Overdue 0}} stat-card-danger{{end}}">
+          <span>Overdue</span>
+          <strong>{{.Summary.Overdue}}</strong>
+        </div>
       </section>
       <section class="recent-panel" aria-labelledby="recent-heading">
         <div class="panel-heading">
@@ -53,15 +61,26 @@
         <ul class="recent-list">
           {{range .Recent}}
           <li>
-            <div class="observation-copy">
-              <span class="reference">#{{printf "%03d" .ID}}</span>
-              <h3>{{.Title}}</h3>
-              <p>{{.Location}}</p>
-            </div>
-            <div class="observation-meta">
-              <span class="badge" data-priority="{{.Priority}}">{{.Priority}} priority</span>
-              <span class="status-label" data-status="{{.Status}}">{{.Status}}</span>
-            </div>
+            <a class="recent-item-link" href="/defects#defect-{{.ID}}">
+              <div class="observation-copy">
+                <div class="observation-topline">
+                  <span class="reference">#{{printf "%03d" .ID}}</span>
+                  {{if .Category}}<span class="category-tag" data-category="{{.Category}}">{{.Category}}</span>{{end}}
+                  {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
+                </div>
+                <h3>{{.Title}}</h3>
+                <p class="observation-submeta">
+                  <span>{{.Location}}</span>
+                  {{if .Assignee}}<span class="meta-sep" aria-hidden="true">·</span><span>{{.Assignee}}</span>{{end}}
+                  {{if .DueDate}}<span class="meta-sep" aria-hidden="true">·</span><span>Due {{.DueDate}}</span>{{end}}
+                </p>
+              </div>
+              <div class="observation-meta">
+                {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
+                <span class="badge" data-priority="{{.Priority}}">{{.Priority}} priority</span>
+                <span class="status-label" data-status="{{.Status}}">{{.Status}}</span>
+              </div>
+            </a>
           </li>
           {{end}}
         </ul>

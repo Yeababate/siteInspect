@@ -367,16 +367,34 @@ button {
 
 .overview-stats {
   display: grid;
-  grid-template-columns: repeat(4, minmax(0, 1fr));
-  gap: 16px;
+  grid-template-columns: repeat(6, minmax(0, 1fr));
+  gap: 14px;
   margin-bottom: 30px;
 }
 
 .stat-card {
-  padding: 22px 24px;
+  padding: 20px 20px;
   border: 1px solid var(--line);
   border-radius: 10px;
   background: #fff;
+}
+
+.stat-card-warn {
+  border-color: #e6c68a;
+  background: #fffaf0;
+}
+
+.stat-card-warn strong {
+  color: #8c5a12;
+}
+
+.stat-card-danger {
+  border-color: #e4b4ac;
+  background: #fff6f4;
+}
+
+.stat-card-danger strong {
+  color: #9b2c1d;
 }
 
 .stat-card span {
@@ -428,11 +446,25 @@ button {
 }
 
 .recent-list li {
+  display: block;
+  padding: 0;
+}
+
+.recent-item-link {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 20px;
   padding: 18px 24px;
+  transition: background-color 0.12s ease;
+}
+
+.recent-item-link:hover {
+  background: #f6f8fb;
+}
+
+.recent-item-link:focus-visible {
+  outline-offset: -3px;
 }
 
 .recent-list li + li {
@@ -492,6 +524,12 @@ button {
   margin-top: 18px;
 }
 
+@media (max-width: 1020px) {
+  .overview-stats {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+}
+
 @media (max-width: 700px) {
   .nav-links {
     gap: 16px;
@@ -514,10 +552,10 @@ button {
   }
 
   .stat-card {
-    padding: 18px;
+    padding: 16px;
   }
 
-  .recent-list li {
+  .recent-item-link {
     align-items: flex-start;
     flex-direction: column;
     gap: 12px;
@@ -692,14 +730,42 @@ button {
 
 .filter-grid {
   display: grid;
-  grid-template-columns: minmax(220px, 2fr) minmax(140px, 1fr) minmax(140px, 1fr) auto;
+  grid-template-columns: minmax(200px, 2fr) repeat(3, minmax(130px, 1fr)) auto auto;
   gap: 14px;
   align-items: end;
+}
+
+.filter-toggle {
+  display: flex;
+  align-items: center;
+  min-height: 44px;
+}
+
+.checkbox-label {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--ink);
+  cursor: pointer;
+  white-space: nowrap;
+  user-select: none;
+}
+
+.checkbox-label input[type="checkbox"] {
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  accent-color: #335fa8;
+  cursor: pointer;
 }
 
 .filter-actions {
   display: flex;
   align-items: flex-end;
+  gap: 8px;
 }
 
 /* Table cell refinements */
@@ -902,6 +968,25 @@ button {
   gap: 8px;
 }
 
+@media (max-width: 1080px) {
+  .filter-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .filter-search {
+    grid-column: 1 / -1;
+  }
+
+  .filter-toggle {
+    grid-column: 1 / 2;
+  }
+
+  .filter-actions {
+    grid-column: 2 / -1;
+    justify-content: flex-end;
+  }
+}
+
 @media (max-width: 800px) {
   .filter-bar {
     padding: 18px;
@@ -915,12 +1000,18 @@ button {
     grid-column: 1 / -1;
   }
 
+  .filter-toggle {
+    grid-column: 1 / -1;
+    min-height: auto;
+  }
+
   .filter-actions {
     grid-column: 1 / -1;
+    justify-content: stretch;
   }
 
   .filter-actions .button-secondary {
-    width: 100%;
+    flex: 1 1 0;
   }
 
   th,
@@ -931,11 +1022,351 @@ button {
 
 @media (max-width: 540px) {
   .filter-grid,
-  .modal-row {
+  .modal-row,
+  .modal-row-three {
     grid-template-columns: 1fr;
   }
 
   .modal-card {
     padding: 18px;
   }
+
+  .photo-upload-bar {
+    flex-direction: column;
+    align-items: stretch;
+  }
+}
+
+/* V2 construction field badges, metadata, photos, and activity log */
+.observation-topline {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 3px;
+}
+
+.observation-submeta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.meta-sep {
+  color: #b0b9c8;
+}
+
+.category-tag {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 3px 8px;
+  border-radius: 5px;
+  background: #eef2f7;
+  color: #3a4a63;
+  white-space: nowrap;
+}
+
+.category-tag[data-category="Structural"] {
+  background: #ede9fe;
+  color: #52369c;
+}
+
+.category-tag[data-category="Electrical"] {
+  background: #fef3c7;
+  color: #854d0e;
+}
+
+.category-tag[data-category="Plumbing"] {
+  background: #e0f2fe;
+  color: #075985;
+}
+
+.category-tag[data-category="HVAC"] {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.category-tag[data-category="Finishing"] {
+  background: #f3e8ff;
+  color: #6b21a8;
+}
+
+.category-tag[data-category="Safety"] {
+  background: #fee2e2;
+  color: #991b1b;
+}
+
+.overdue-pill {
+  display: inline-block;
+  font-size: 11px;
+  font-weight: 700;
+  padding: 3px 8px;
+  border-radius: 999px;
+  background: #fde8e4;
+  color: #9b2c1d;
+  border: 1px solid #ecc6be;
+  white-space: nowrap;
+}
+
+.photo-pill {
+  display: inline-block;
+  margin-top: 6px;
+  font-size: 11px;
+  font-weight: 600;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f0f3f8;
+  color: #42536e;
+  border: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.observation-topline .photo-pill {
+  margin-top: 0;
+}
+
+.cell-assignee {
+  white-space: normal;
+  min-width: 110px;
+  max-width: 180px;
+  overflow-wrap: anywhere;
+}
+
+.cell-due {
+  white-space: nowrap;
+}
+
+.cell-due .overdue-pill {
+  margin-left: 6px;
+}
+
+.due-date {
+  font-variant-numeric: tabular-nums;
+}
+
+.modal-wide {
+  width: min(740px, calc(100vw - 32px));
+}
+
+.modal-wide .modal-card {
+  max-height: calc(100svh - 32px);
+  overflow-y: auto;
+}
+
+.modal-ref-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.modal-row-three {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.modal-section {
+  margin-top: 24px;
+  padding-top: 20px;
+  border-top: 1px solid var(--line);
+}
+
+.modal-section-header {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: 12px;
+  margin-bottom: 12px;
+}
+
+.modal-section-header h3 {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.section-count {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 22px;
+  height: 22px;
+  padding: 0 7px;
+  border-radius: 999px;
+  background: #eef2f7;
+  color: var(--ink);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.modal-empty {
+  margin: 0;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+/* Site photos gallery */
+.photo-upload-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-bottom: 14px;
+}
+
+.photo-upload-bar input[type="file"] {
+  flex: 1 1 auto;
+  padding: 8px 10px;
+  font-size: 13px;
+}
+
+.photos-gallery {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(156px, 1fr));
+  gap: 12px;
+}
+
+.photos-gallery > .modal-empty {
+  grid-column: 1 / -1;
+}
+
+.photo-card {
+  margin: 0;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+  background: #fafbfc;
+  display: flex;
+  flex-direction: column;
+}
+
+.photo-thumb-link {
+  display: block;
+  aspect-ratio: 4 / 3;
+  background: #eef2f7;
+  overflow: hidden;
+}
+
+.photo-thumb {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.photo-caption {
+  padding: 8px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.photo-meta {
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.photo-name {
+  font-size: 12px;
+  font-weight: 600;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.photo-size {
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.photo-delete-btn {
+  padding: 4px 8px;
+  font-size: 11px;
+  flex-shrink: 0;
+}
+
+/* Activity log & field notes timeline */
+.notes-timeline {
+  list-style: none;
+  margin: 0 0 16px;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.note-item {
+  padding: 12px 14px;
+  border-radius: 8px;
+  border: 1px solid var(--line);
+  background: #fafbfc;
+}
+
+.note-item-audit {
+  background: #f4f7fc;
+  border-color: #d6e2f5;
+}
+
+.note-head {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+  font-size: 12px;
+}
+
+.note-author {
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.note-kind {
+  font-size: 11px;
+  font-weight: 600;
+  padding: 1px 7px;
+  border-radius: 4px;
+  background: #e9eef5;
+  color: #42536e;
+}
+
+.note-kind-audit {
+  background: #dce8fa;
+  color: #284f94;
+}
+
+.note-time {
+  margin-left: auto;
+  font-size: 11px;
+  color: var(--muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.note-body {
+  margin: 0;
+  font-size: 13px;
+  line-height: 1.5;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.note-form {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px dashed var(--line);
+}
+
+.note-body-field textarea {
+  min-height: 60px;
+}
+
+.note-form-actions {
+  display: flex;
+  justify-content: flex-end;
 }
