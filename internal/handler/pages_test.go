@@ -141,3 +141,43 @@ func TestHomeOverviewUsesStoredRecords(t *testing.T) {
 		t.Fatal("home summary is truncated")
 	}
 }
+
+func TestPagesLoadThemeScriptBeforeStylesheet(t *testing.T) {
+	repo, err := repository.Open(filepath.Join(t.TempDir(), "theme.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+	pages, err := New(service.New(repo), "../../templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name    string
+		handler http.HandlerFunc
+		target  string
+	}{
+		{name: "home", handler: pages.Home, target: "/"},
+		{name: "defects", handler: pages.Defects, target: "/defects"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			rr := httptest.NewRecorder()
+			tc.handler(rr, httptest.NewRequest(http.MethodGet, tc.target, nil))
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d", rr.Code)
+			}
+			body := rr.Body.String()
+			if !strings.Contains(body, `<meta name="color-scheme" content="light dark">`) {
+				t.Fatalf("missing color-scheme meta tag on %s", tc.name)
+			}
+			themeIdx := strings.Index(body, `<script src="/static/js/theme.js"></script>`)
+			cssIdx := strings.Index(body, `<link rel="stylesheet" href="/static/css/style.css">`)
+			if themeIdx == -1 || cssIdx == -1 || themeIdx >= cssIdx {
+				t.Fatalf("expected synchronous theme.js before style.css on %s (theme=%d css=%d)", tc.name, themeIdx, cssIdx)
+			}
+		})
+	}
+}
