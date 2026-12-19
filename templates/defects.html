@@ -3,25 +3,51 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{.CSRF}}">
     <title>Defect register — SiteInspect</title>
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/app.js" defer></script>
   </head>
   <body>
     <header class="nav wrap">
-      <a class="brand" href="/">
-        SiteInspect
-      </a>
-      <a href="/">Back to overview ↗</a>
+      <a class="brand" href="/" aria-label="SiteInspect home">SiteInspect</a>
+      <nav class="nav-links" aria-label="Main navigation">
+        <a href="/">Overview</a>
+        <a href="/defects" aria-current="page">Defect register</a>
+      </nav>
     </header>
     <main class="wrap register">
-      <h1>Defect register</h1>
+      <div class="register-heading">
+        <div>
+          <h1>Defect register</h1>
+          <p class="intro">Log, filter, and track site observations through resolution.</p>
+        </div>
+      </div>
+
+      <section class="overview-stats register-stats" aria-label="Defect summary" data-summary-strip>
+        <div class="stat-card">
+          <span>Total defects</span>
+          <strong data-summary-total>—</strong>
+        </div>
+        <div class="stat-card">
+          <span>Open</span>
+          <strong data-summary-open>—</strong>
+        </div>
+        <div class="stat-card">
+          <span>In progress</span>
+          <strong data-summary-in-progress>—</strong>
+        </div>
+        <div class="stat-card">
+          <span>Resolved</span>
+          <strong data-summary-resolved>—</strong>
+        </div>
+      </section>
+
       <section class="report" aria-labelledby="report-heading">
         <h2 id="report-heading">Report a defect</h2>
         <p class="note">New observations start with Open status.</p>
-        {{if .Error}}
-        <p class="form-error" role="alert">{{.Error}}</p>
-        {{end}}
-        <form method="post" action="/defects">
+        <p id="form-error" class="form-error{{if not .Error}} is-hidden{{end}}" role="alert">{{.Error}}</p>
+        <form id="report-form" method="post" action="/defects">
           <input type="hidden" name="csrf_token" value="{{.CSRF}}">
           <div class="form-grid">
             <div class="field">
@@ -40,11 +66,51 @@
                 <option value="High" {{if eq .Values.Priority "High"}}selected{{end}}>High</option>
               </select>
             </div>
+            <div class="field field-full">
+              <label for="description">Description <span class="label-optional">(optional)</span></label>
+              <textarea id="description" name="description" rows="3" maxlength="1000" placeholder="Add measurements, photo references, or remediation notes">{{.Values.Description}}</textarea>
+            </div>
           </div>
-          <button class="button" type="submit">Save defect <span aria-hidden="true">→</span></button>
+          <div class="form-actions">
+            <button id="report-submit" class="button" type="submit">Save defect <span aria-hidden="true">→</span></button>
+          </div>
         </form>
       </section>
-      <p class="note">Latest 200 observations · Saved to this installation.</p>
+
+      <div id="status-banner" class="status-banner is-hidden" role="status" aria-live="polite"></div>
+
+      <section class="filter-bar" aria-label="Filter defects">
+        <form id="filter-form" class="filter-grid">
+          <div class="field filter-search">
+            <label for="filter-q">Search</label>
+            <input id="filter-q" name="q" type="search" maxlength="160" placeholder="Search title, location, or description">
+          </div>
+          <div class="field">
+            <label for="filter-status">Status</label>
+            <select id="filter-status" name="status">
+              <option value="">All</option>
+              <option value="Open">Open</option>
+              <option value="In progress">In progress</option>
+              <option value="Resolved">Resolved</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="filter-priority">Priority</label>
+            <select id="filter-priority" name="priority">
+              <option value="">All</option>
+              <option value="Low">Low</option>
+              <option value="Medium">Medium</option>
+              <option value="High">High</option>
+            </select>
+          </div>
+          <div class="filter-actions">
+            <button id="filter-clear" class="button-secondary" type="button">Clear</button>
+          </div>
+        </form>
+      </section>
+
+      <p id="register-note" class="note">Latest 200 observations · Saved to this installation.</p>
+
       <div class="table-container">
         <table>
           <caption class="sr-only">Recorded site defects</caption>
@@ -55,26 +121,100 @@
               <th scope="col">Location</th>
               <th scope="col">Priority</th>
               <th scope="col">Status</th>
+              <th scope="col" class="col-actions">Actions</th>
             </tr>
           </thead>
-          <tbody>
+          <tbody id="defects-tbody">
             {{range .Defects}}
-            <tr>
+            <tr data-defect-id="{{.ID}}">
               <td class="reference">#{{printf "%03d" .ID}}</td>
-              <td><b>{{.Title}}</b></td>
-              <td>{{.Location}}</td>
-              <td><span class="badge">{{.Priority}}</span></td>
-              <td>{{.Status}}</td>
+              <td class="cell-observation">
+                <b class="obs-title">{{.Title}}</b>
+                {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
+              </td>
+              <td class="cell-location">{{.Location}}</td>
+              <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
+              <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
+              <td class="cell-actions"><span class="muted-hint">—</span></td>
             </tr>
             {{else}}
             <tr>
-              <td colspan="5">No defects yet. Report your first observation above.</td>
+              <td colspan="6" class="empty-cell">No defects yet. Report your first observation above.</td>
             </tr>
             {{end}}
           </tbody>
         </table>
       </div>
     </main>
+
+    <dialog id="edit-dialog" class="modal" aria-labelledby="edit-dialog-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span id="edit-ref" class="reference"></span>
+            <h2 id="edit-dialog-title">Edit defect</h2>
+          </div>
+          <button id="edit-close" class="icon-button" type="button" aria-label="Close edit dialog">×</button>
+        </div>
+        <p id="edit-error" class="form-error is-hidden" role="alert"></p>
+        <form id="edit-form" class="modal-form">
+          <div class="field">
+            <label for="edit-title">Observation</label>
+            <input id="edit-title" name="title" maxlength="160" required>
+          </div>
+          <div class="field">
+            <label for="edit-location">Location</label>
+            <input id="edit-location" name="location" maxlength="160" required>
+          </div>
+          <div class="field">
+            <label for="edit-description">Description <span class="label-optional">(optional)</span></label>
+            <textarea id="edit-description" name="description" rows="4" maxlength="1000"></textarea>
+          </div>
+          <div class="modal-row">
+            <div class="field">
+              <label for="edit-priority">Priority</label>
+              <select id="edit-priority" name="priority" required>
+                <option value="Low">Low</option>
+                <option value="Medium">Medium</option>
+                <option value="High">High</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="edit-status">Status</label>
+              <select id="edit-status" name="status" required>
+                <option value="Open">Open</option>
+                <option value="In progress">In progress</option>
+                <option value="Resolved">Resolved</option>
+              </select>
+            </div>
+          </div>
+          <div class="modal-footer">
+            <button id="edit-cancel" class="button-secondary" type="button">Cancel</button>
+            <button id="edit-save" class="button" type="submit">Save changes</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <dialog id="delete-dialog" class="modal modal-compact" aria-labelledby="delete-dialog-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="delete-dialog-title">Delete defect</h2>
+          <button id="delete-close" class="icon-button" type="button" aria-label="Close delete dialog">×</button>
+        </div>
+        <p id="delete-error" class="form-error is-hidden" role="alert"></p>
+        <p class="modal-copy">
+          Are you sure you want to permanently delete
+          <strong id="delete-target"></strong>?
+          This action cannot be undone.
+        </p>
+        <div class="modal-footer">
+          <button id="delete-cancel" class="button-secondary" type="button">Cancel</button>
+          <button id="delete-confirm" class="button button-danger" type="button">Delete defect</button>
+        </div>
+      </div>
+    </dialog>
+
     <footer class="wrap">
       SiteInspect
     </footer>
