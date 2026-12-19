@@ -9,49 +9,69 @@
     <script src="/static/js/app.js" defer></script>
   </head>
   <body>
-    <header class="nav wrap">
-      <a class="brand" href="/" aria-label="SiteInspect home">SiteInspect</a>
-      <nav class="nav-links" aria-label="Main navigation">
-        <a href="/">Overview</a>
-        <a href="/defects" aria-current="page">Defect register</a>
-      </nav>
-    </header>
+    <div class="topbar">
+      <header class="nav wrap">
+        <a class="brand" href="/" aria-label="SiteInspect home">
+          <span class="brand-mark" aria-hidden="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
+              <path d="M9 12l2 2 4-4"></path>
+              <path d="M3 9h18"></path>
+            </svg>
+          </span>
+          <span class="brand-name">SiteInspect</span>
+        </a>
+        <div class="nav-actions">
+          <nav class="nav-links" aria-label="Main navigation">
+            <a href="/">Overview</a>
+            <a href="/defects" aria-current="page">Defect register</a>
+          </nav>
+          <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Toggle dark mode" aria-pressed="false">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+            </svg>
+            <span class="theme-toggle-label">Dark</span>
+          </button>
+        </div>
+      </header>
+    </div>
     <main class="wrap register">
       <div class="register-heading">
         <div>
           <h1>Defect register</h1>
           <p class="intro">Log, filter, and track site observations through resolution.</p>
         </div>
+        <button type="button" id="toggle-report" class="button" aria-expanded="true" aria-controls="report-panel">+ Report defect</button>
       </div>
 
       <section class="overview-stats register-stats" aria-label="Defect summary" data-summary-strip>
-        <div class="stat-card">
+        <div class="stat-card" data-tone="total">
           <span>Total defects</span>
-          <strong data-summary-total>—</strong>
+          <strong id="stat-total" data-summary-total>—</strong>
         </div>
-        <div class="stat-card">
+        <div class="stat-card" data-tone="open">
           <span>Open</span>
-          <strong data-summary-open>—</strong>
+          <strong id="stat-open" data-summary-open>—</strong>
         </div>
-        <div class="stat-card">
+        <div class="stat-card" data-tone="progress">
           <span>In progress</span>
-          <strong data-summary-in-progress>—</strong>
+          <strong id="stat-in-progress" data-summary-in-progress>—</strong>
         </div>
-        <div class="stat-card">
+        <div class="stat-card" data-tone="resolved">
           <span>Resolved</span>
-          <strong data-summary-resolved>—</strong>
+          <strong id="stat-resolved" data-summary-resolved>—</strong>
         </div>
-        <div class="stat-card" data-summary-high-open-card>
+        <div class="stat-card" data-tone="high" data-summary-high-open-card>
           <span>High open</span>
-          <strong data-summary-high-open>—</strong>
+          <strong id="stat-high-open" data-summary-high-open>—</strong>
         </div>
-        <div class="stat-card" data-summary-overdue-card>
+        <div class="stat-card" data-tone="overdue" data-summary-overdue-card>
           <span>Overdue</span>
-          <strong data-summary-overdue>—</strong>
+          <strong id="stat-overdue" data-summary-overdue>—</strong>
         </div>
       </section>
 
-      <section class="report" aria-labelledby="report-heading">
+      <section id="report-panel" class="report report-panel" aria-labelledby="report-heading">
         <h2 id="report-heading">Report a defect</h2>
         <p class="note">New observations start with Open status.</p>
         <p id="form-error" class="form-error{{if not .Error}} is-hidden{{end}}" role="alert">{{.Error}}</p>
@@ -107,6 +127,19 @@
 
       <div id="status-banner" class="status-banner is-hidden" role="status" aria-live="polite"></div>
 
+      <div class="register-toolbar" aria-label="Status quick filters and view switcher">
+        <div class="status-tabs" role="group" aria-label="Filter by status">
+          <button type="button" class="status-tab is-active" data-status-filter="">All</button>
+          <button type="button" class="status-tab" data-status-filter="Open">Open</button>
+          <button type="button" class="status-tab" data-status-filter="In progress">In progress</button>
+          <button type="button" class="status-tab" data-status-filter="Resolved">Resolved</button>
+        </div>
+        <div class="view-switcher" role="group" aria-label="Switch layout view">
+          <button type="button" id="view-table" class="view-btn is-active" aria-pressed="true">Table</button>
+          <button type="button" id="view-board" class="view-btn" aria-pressed="false">Board</button>
+        </div>
+      </div>
+
       <section class="filter-bar" aria-label="Filter defects">
         <form id="filter-form" class="filter-grid">
           <div class="field filter-search">
@@ -159,54 +192,80 @@
 
       <p id="register-note" class="note">Latest 200 observations · Saved to this installation.</p>
 
-      <div class="table-container">
-        <table>
-          <caption class="sr-only">Recorded site defects</caption>
-          <thead>
-            <tr>
-              <th scope="col">Reference</th>
-              <th scope="col">Observation</th>
-              <th scope="col">Trade</th>
-              <th scope="col">Location</th>
-              <th scope="col">Assignee</th>
-              <th scope="col">Due date</th>
-              <th scope="col">Priority</th>
-              <th scope="col">Status</th>
-              <th scope="col" class="col-actions">Actions</th>
-            </tr>
-          </thead>
-          <tbody id="defects-tbody">
-            {{range .Defects}}
-            <tr id="defect-{{.ID}}" data-defect-id="{{.ID}}">
-              <td class="reference">#{{printf "%03d" .ID}}</td>
-              <td class="cell-observation">
-                <b class="obs-title">{{.Title}}</b>
-                {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
-                {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
-              </td>
-              <td><span class="category-tag" data-category="{{.Category}}">{{if .Category}}{{.Category}}{{else}}General{{end}}</span></td>
-              <td class="cell-location">{{.Location}}</td>
-              <td class="cell-assignee">{{if .Assignee}}{{.Assignee}}{{else}}<span class="muted-hint">—</span>{{end}}</td>
-              <td class="cell-due">
-                {{if .DueDate}}
-                <span class="due-date">{{.DueDate}}</span>
-                {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
-                {{else}}
-                <span class="muted-hint">—</span>
-                {{end}}
-              </td>
-              <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
-              <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
-              <td class="cell-actions"><span class="muted-hint">—</span></td>
-            </tr>
-            {{else}}
-            <tr>
-              <td colspan="9" class="empty-cell">No defects yet. Report your first observation above.</td>
-            </tr>
-            {{end}}
-          </tbody>
-        </table>
+      <div id="table-view">
+        <div class="table-container">
+          <table>
+            <caption class="sr-only">Recorded site defects</caption>
+            <thead>
+              <tr>
+                <th scope="col">Reference</th>
+                <th scope="col">Observation</th>
+                <th scope="col">Trade</th>
+                <th scope="col">Location</th>
+                <th scope="col">Assignee</th>
+                <th scope="col">Due date</th>
+                <th scope="col">Priority</th>
+                <th scope="col">Status</th>
+                <th scope="col" class="col-actions">Actions</th>
+              </tr>
+            </thead>
+            <tbody id="defects-tbody">
+              {{range .Defects}}
+              <tr id="defect-{{.ID}}" data-defect-id="{{.ID}}">
+                <td class="reference">#{{printf "%03d" .ID}}</td>
+                <td class="cell-observation">
+                  <b class="obs-title">{{.Title}}</b>
+                  {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
+                  {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
+                </td>
+                <td><span class="category-tag" data-category="{{.Category}}">{{if .Category}}{{.Category}}{{else}}General{{end}}</span></td>
+                <td class="cell-location">{{.Location}}</td>
+                <td class="cell-assignee">{{if .Assignee}}{{.Assignee}}{{else}}<span class="muted-hint">—</span>{{end}}</td>
+                <td class="cell-due">
+                  {{if .DueDate}}
+                  <span class="due-date">{{.DueDate}}</span>
+                  {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
+                  {{else}}
+                  <span class="muted-hint">—</span>
+                  {{end}}
+                </td>
+                <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
+                <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
+                <td class="cell-actions"><span class="muted-hint">—</span></td>
+              </tr>
+              {{else}}
+              <tr>
+                <td colspan="9" class="empty-cell">No defects yet. Report your first observation above.</td>
+              </tr>
+              {{end}}
+            </tbody>
+          </table>
+        </div>
       </div>
+
+      <section id="board-view" class="kanban-board" hidden aria-label="Defect status board">
+        <div class="kanban-col" data-status="Open">
+          <div class="kanban-col-head">
+            <h2>Open</h2>
+            <span class="kanban-count" id="board-count-open">0</span>
+          </div>
+          <div class="kanban-cards" id="board-col-open"></div>
+        </div>
+        <div class="kanban-col" data-status="In progress">
+          <div class="kanban-col-head">
+            <h2>In progress</h2>
+            <span class="kanban-count" id="board-count-progress">0</span>
+          </div>
+          <div class="kanban-cards" id="board-col-progress"></div>
+        </div>
+        <div class="kanban-col" data-status="Resolved">
+          <div class="kanban-col-head">
+            <h2>Resolved</h2>
+            <span class="kanban-count" id="board-count-resolved">0</span>
+          </div>
+          <div class="kanban-cards" id="board-col-resolved"></div>
+        </div>
+      </section>
     </main>
 
     <dialog id="edit-dialog" class="modal modal-wide" aria-labelledby="edit-dialog-title">
@@ -291,11 +350,19 @@
           </div>
           <p id="photos-error" class="form-error is-hidden" role="alert"></p>
           <form id="photo-upload-form" class="photo-upload-bar">
-            <label class="sr-only" for="photo-input">Choose site photo</label>
-            <input id="photo-input" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            <label for="photo-input" id="photo-dropzone" class="photo-dropzone">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span class="photo-dropzone-text">Drop a site photo here or click to browse</span>
+              <span id="photo-selected-name" class="photo-selected-name"></span>
+              <input id="photo-input" class="photo-input-hidden" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            </label>
             <button id="photo-upload-btn" class="button-secondary" type="submit">Upload photo</button>
           </form>
-          <div id="photos-gallery" class="photos-gallery"></div>
+          <div id="photos-gallery" class="photos-gallery photo-grid"></div>
         </section>
 
         <section class="modal-section" aria-labelledby="notes-heading">
@@ -303,7 +370,7 @@
             <h3 id="notes-heading">Activity log &amp; field notes</h3>
           </div>
           <p id="notes-error" class="form-error is-hidden" role="alert"></p>
-          <ol id="notes-timeline" class="notes-timeline"></ol>
+          <ol id="notes-timeline" class="notes-timeline notes-list"></ol>
           <form id="note-form" class="note-form">
             <div class="modal-row">
               <div class="field">
@@ -342,8 +409,17 @@
       </div>
     </dialog>
 
+    <dialog id="lightbox-dialog" class="modal lightbox-modal" aria-label="Site photo preview">
+      <div class="lightbox-card">
+        <button type="button" id="lightbox-close" class="icon-button lightbox-close" aria-label="Close preview">✕</button>
+        <img id="lightbox-img" class="lightbox-img" alt="">
+        <p id="lightbox-caption" class="lightbox-caption"></p>
+      </div>
+    </dialog>
+
     <footer class="wrap">
       SiteInspect
     </footer>
+    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
   </body>
 </html>
