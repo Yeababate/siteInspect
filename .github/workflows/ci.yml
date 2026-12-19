@@ -1,0 +1,180 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  go:
+    name: Go Test, Build & Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Check formatting (gofmt)
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files are not properly formatted:"
+            echo "$unformatted"
+            exit 1
+          fi
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test with race detector and coverage
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -v -race -coverprofile=coverage.out ./...
+          echo "=== Coverage Summary ==="
+          go tool cover -func=coverage.out | tail -n 1
+
+      - name: Build server binary
+        env:
+          CGO_ENABLED: "1"
+        run: go build -o bin/siteinspect ./cmd/server
+
+      - name: Live binary smoke test
+        run: |
+          set -euo pipefail
+
+          rm -rf /tmp/ci.db /tmp/ci.db-shm /tmp/ci.db-wal /tmp/ci-uploads
+
+          ADDR=127.0.0.1:18099 \
+          DATABASE_PATH=/tmp/ci.db \
+          UPLOADS_DIR=/tmp/ci-uploads \
+          ./bin/siteinspect > /tmp/ci-server.log 2>&1 &
+          SERVER_PID=$!
+
+          cleanup() {
+            if kill -0 "$SERVER_PID" 2>/dev/null; then
+              kill -TERM "$SERVER_PID" 2>/dev/null || true
+              wait "$SERVER_PID" 2>/dev/null || true
+            fi
+          }
+          trap cleanup EXIT
+
+          ready=0
+          for _ in $(seq 1 50); do
+            if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+              echo "Server exited prematurely:"
+              cat /tmp/ci-server.log
+              exit 1
+            fi
+            if curl -fsS -o /dev/null http://127.0.0.1:18099/api/summary 2>/dev/null; then
+              ready=1
+              break
+            fi
+            sleep 0.2
+          done
+
+          if [ "$ready" -ne 1 ]; then
+            echo "Server failed to become ready in time:"
+            cat /tmp/ci-server.log
+            exit 1
+          fi
+
+          for path in \
+            "/" \
+            "/defects" \
+            "/static/css/style.css" \
+            "/static/js/theme.js" \
+            "/static/js/app.js" \
+            "/api/defects" \
+            "/api/summary"
+          do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18099${path}")"
+            echo "GET ${path} -> HTTP ${status}"
+            if [ "$status" -ne 200 ]; then
+              echo "Expected HTTP 200 for ${path}, got ${status}"
+              cat /tmp/ci-server.log
+              exit 1
+            fi
+          done
+
+          trap - EXIT
+          kill -TERM "$SERVER_PID"
+          set +e
+          wait "$SERVER_PID"
+          exit_code=$?
+          set -e
+
+          if [ "$exit_code" -ne 0 ]; then
+            echo "Expected clean exit code 0 after SIGTERM, got ${exit_code}"
+            cat /tmp/ci-server.log
+            exit 1
+          fi
+          echo "Server shut down cleanly with exit code 0"
+
+  frontend-csp:
+    name: Frontend Syntax & CSP Guards
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Check JavaScript syntax
+        run: |
+          node --check static/js/theme.js
+          node --check static/js/app.js
+
+      - name: Strict CSP & XSS guard checks
+        run: |
+          set -euo pipefail
+          failed=0
+
+          if grep -rnEi 'style=' templates/*.html; then
+            echo "FAIL: Inline style= attribute found in templates/*.html"
+            failed=1
+          fi
+
+          if grep -rnEi '\bon[a-z]+=' templates/*.html; then
+            echo "FAIL: Inline event handler (on*=) found in templates/*.html"
+            failed=1
+          fi
+
+          if grep -rnPi '<script(?![^>]*\bsrc=)' templates/*.html; then
+            echo "FAIL: Inline <script> without src= found in templates/*.html"
+            failed=1
+          fi
+
+          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|\.style\.|eval\(|new Function' static/js/*.js; then
+            echo "FAIL: Forbidden DOM/eval pattern found in static/js/*.js"
+            failed=1
+          fi
+
+          if grep -rnEi 'url\(' static/css/style.css; then
+            echo "FAIL: url() found in static/css/style.css"
+            failed=1
+          fi
+
+          if [ "$failed" -ne 0 ]; then
+            exit 1
+          fi
+          echo "All strict CSP & XSS guard checks passed"
