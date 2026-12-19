@@ -1972,6 +1972,14 @@ dialog.lightbox-modal[open] {
   gap: 12px;
 }
 
+.lightbox-card {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+}
+
 dialog.lightbox-modal::backdrop {
   background: rgba(4, 9, 20, 0.82);
   backdrop-filter: blur(6px);
@@ -2298,6 +2306,10 @@ footer {
 
   .brand {
     font-size: 17px;
+  }
+
+  .nav-actions {
+    display: contents;
   }
 
   .nav-links {
