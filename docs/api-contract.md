@@ -273,3 +273,12 @@ Extend `DefectFilter`:
   - `DeletePhoto(ctx context.Context, defectID, photoID int) error`
   - `ListNotes(ctx context.Context, defectID int) ([]model.Note, error)`
   - `AddNote(ctx context.Context, defectID int, author, body string) (model.Note, error)`
+
+### 6.7 V2 Contract Clarifications (Frozen)
+- **Photo route matching in middleware**: Match exact 4-segment path `/api/defects/<single-non-empty-segment>/photos` on `POST` (not naive prefix/suffix) so only the photo upload route gets the `5 MiB + 64 KiB` multipart limit.
+- **Photo size errors**: `> 5*1024*1024` bytes inside a valid multipart part returns `service.ErrFileTooLarge` → HTTP `413 payload_too_large` (same as `*http.MaxBytesError`). `0`-byte files or unsupported MIME types return `service.ErrValidation` → HTTP `422 validation_error`.
+- **`DELETE /api/defects/{id}` photo cleanup**: `service.Delete` lists attached photos *before* calling `repo.Delete` (since `ON DELETE CASCADE` removes rows) and removes their files from `uploadsDir` only after `repo.Delete` succeeds.
+- **Search (`q`) scope**: `ListFiltered` matches `q` case-insensitively across `title`, `location`, `description`, and `assignee`.
+- **CSV export**: Uses `ListFiltered` (200-row cap consistent with register) and Go `encoding/csv` (RFC 4180 quoting) after prefixing any cell starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`.
+- **`PATCH` rules**: `{"category": ""}` returns `422 validation_error` (default `"General"` is create-only). `{"due_date": ""}` and `{"assignee": ""}` clear those fields. Automatic `status_change` note is written *only* when `status` actually changes from its previous value.
+- **Overdue boundary**: `due_date != ""` and `due_date < UTC today (YYYY-MM-DD)` and `status != "Resolved"` (today is not overdue; strict calendar dates via `time.Parse("2006-01-02", v)`).
