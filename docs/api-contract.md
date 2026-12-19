@@ -21,7 +21,7 @@ Go struct fields and tags:
 - `ID int` (`json:"id"`)
 - `Title string` (`json:"title"`) — required, trimmed, 1–160 runes, valid UTF-8, no control characters
 - `Location string` (`json:"location"`) — required, trimmed, 1–160 runes, valid UTF-8, no control characters
-- `Description string` (`json:"description"`) — optional, trimmed, 0–1000 runes, valid UTF-8, no control characters except `\n` and `\t` (normalize `\r\n` to `\n`)
+- `Description string` (`json:"description"`) — optional, trimmed, 0–1000 runes, valid UTF-8; normalize `\r\n` to `\n`, then reject any control characters except `\n` and `\t` (bare `\r` is rejected as `422`)
 - `Priority string` (`json:"priority"`) — enum: `"Low"`, `"Medium"`, `"High"`
 - `Status string` (`json:"status"`) — enum: `"Open"`, `"In progress"`, `"Resolved"` (new defects always start as `"Open"`)
 - `CreatedAt string` (`json:"created_at"`) — SQLite timestamp (`CURRENT_TIMESTAMP`)
@@ -59,9 +59,9 @@ Go struct fields and tags:
 - **API routes** (`/api/...`):
   - Subject to the exact same Host check, Basic Auth (when `APP_PASSWORD` is set), Origin check, `Sec-Fetch-Site` check, 8 KiB body limit, and write rate limiter (1/s, burst 20).
   - Unsafe requests (`POST`, `PATCH`, `PUT`, `DELETE`) require `X-CSRF-Token` header matching the signed CSRF cookie (`hmac.Equal`).
-  - `POST`, `PATCH`, `PUT` require `Content-Type: application/json` (parsed with `mime.ParseMediaType`).
+  - `POST`, `PATCH`, `PUT` require `Content-Type: application/json` (parsed with `mime.ParseMediaType`) and wrap `r.Body` with `http.MaxBytesReader(w, r.Body, 8*1024)` (without calling `ParseForm`). `handler/api.go` maps `*http.MaxBytesError` to `413 payload_too_large` JSON.
   - `DELETE` does not require a `Content-Type` header or body.
-  - Middleware errors on `/api/...` paths return JSON (`Content-Type: application/json; charset=utf-8`) using the standard error envelope below.
+  - Middleware errors and `RequestLog` panic recoveries on `/api/...` paths return JSON (`Content-Type: application/json; charset=utf-8`) using the standard error envelope below.
 - **CSP header**:
   `default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'`
 - **CSRF token exposure to JS**:
@@ -88,15 +88,16 @@ Codes: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found`
 - Query parameters (all optional):
   - `status`: `Open`, `In progress`, or `Resolved`
   - `priority`: `Low`, `Medium`, or `High`
-  - `q`: case-insensitive substring search across `title`, `location`, and `description` (trimmed, max 160 runes, no control chars)
+  - `q`: case-insensitive substring search across `title`, `location`, and `description`. Trimmed first; whitespace-only `q` becomes `""` (`200 OK`, unfiltered). `q` > 160 runes, invalid UTF-8, or containing control characters returns `400 bad_request`. Repository escapes `\`, `%`, and `_` with `\` using `ESCAPE '\'` in SQLite `LIKE` clauses.
 - Returns latest 200 matching defects ordered by `id DESC`, plus overall `summary`.
 - `200 OK`: `{"defects": [...], "summary": {...}}` (never `null` for `defects`, always `[]`)
 - `400 Bad Request`: invalid `status`, `priority`, or `q`
 
 ### `POST /api/defects`
-- Request body: `{"title": "...", "location": "...", "priority": "Low|Medium|High", "description": "..."}` (unknown JSON fields rejected; trailing JSON rejected).
+- Request body: `{"title": "...", "location": "...", "priority": "Low|Medium|High", "description": "..."}` (decoded into a dedicated create struct with `DisallowUnknownFields()`, so `"status"` or any unknown field returns `400`; trailing JSON also rejected with `400`).
 - `201 Created`: `{"defect": {...}, "summary": {...}}` with `Location: /api/defects/{id}` header.
-- `400 Bad Request`: malformed JSON or unknown fields.
+- `400 Bad Request`: malformed JSON, empty body, or unknown fields.
+- `413 Payload Too Large`: request body exceeds 8 KiB.
 - `422 Unprocessable Entity`: validation failure.
 
 ### `GET /api/defects/{id}`
@@ -106,10 +107,11 @@ Codes: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found`
 - `404 Not Found`: defect does not exist.
 
 ### `PATCH /api/defects/{id}`
-- Request body: any non-empty subset of `title`, `location`, `description`, `priority`, `status` (unknown JSON fields rejected).
+- Request body: any non-empty subset of `title`, `location`, `description`, `priority`, `status` (unknown JSON fields and trailing JSON rejected). `{}` or all-null fields (e.g. `{"title": null}` alone) are treated as an empty update (`400 bad_request`).
 - `200 OK`: `{"defect": {...}, "summary": {...}}`
-- `400 Bad Request`: invalid ID, malformed JSON, unknown fields, or empty update object `{}`.
+- `400 Bad Request`: invalid ID, malformed JSON, unknown fields, or empty update.
 - `404 Not Found`: defect does not exist.
+- `413 Payload Too Large`: request body exceeds 8 KiB.
 - `422 Unprocessable Entity`: validation failure on any supplied field.
 
 ### `DELETE /api/defects/{id}`
@@ -131,6 +133,14 @@ Codes: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found`
   - `Create(ctx context.Context, d model.Defect) (int64, error)`
   - `Update(ctx context.Context, id int, u model.DefectUpdate) (model.Defect, error)`
   - `Delete(ctx context.Context, id int) error`
+- `*service.DefectService` methods:
+  - `List(ctx context.Context) ([]model.Defect, error)`
+  - `ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error)`
+  - `GetByID(ctx context.Context, id int) (model.Defect, error)` (returns `ErrNotFound` for `id <= 0`)
+  - `Summary(ctx context.Context) (model.Summary, error)`
+  - `Create(ctx context.Context, d model.Defect) (int64, error)`
+  - `Update(ctx context.Context, id int, u model.DefectUpdate) (model.Defect, error)` (returns `ErrNotFound` for `id <= 0`)
+  - `Delete(ctx context.Context, id int) error` (returns `ErrNotFound` for `id <= 0`)
 - `service` sentinel errors:
   - `ErrValidation`
   - `ErrNotFound` (equals/wraps `repository.ErrNotFound`)
