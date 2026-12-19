@@ -1,15 +1,20 @@
 package handler
 
 import (
+	"bytes"
 	"context"
+	"encoding/csv"
 	"encoding/json"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"siteinspect/internal/middleware"
 	"siteinspect/internal/model"
@@ -25,20 +30,23 @@ type apiErrorEnvelope struct {
 }
 
 type apiEnv struct {
-	repo    *repository.SQLite
-	handler http.Handler
-	cookie  *http.Cookie
+	repo       *repository.SQLite
+	uploadsDir string
+	handler    http.Handler
+	cookie     *http.Cookie
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
 	t.Helper()
-	repo, err := repository.Open(filepath.Join(t.TempDir(), "api.db"))
+	tmp := t.TempDir()
+	repo, err := repository.Open(filepath.Join(tmp, "api.db"))
 	if err != nil {
 		t.Fatalf("repository.Open: %v", err)
 	}
 	t.Cleanup(func() { _ = repo.Close() })
 
-	svc := service.New(repo)
+	uploadsDir := filepath.Join(tmp, "uploads")
+	svc := service.NewWithUploads(repo, uploadsDir)
 	pages, err := New(svc, "../../templates")
 	if err != nil {
 		t.Fatalf("handler.New: %v", err)
@@ -63,7 +71,33 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	if len(cookies) == 0 {
 		t.Fatal("expected CSRF cookie on GET /api/summary")
 	}
-	return &apiEnv{repo: repo, handler: secured, cookie: cookies[0]}
+	return &apiEnv{repo: repo, uploadsDir: uploadsDir, handler: secured, cookie: cookies[0]}
+}
+
+func (e *apiEnv) doMultipart(t *testing.T, target, fieldName, filename string, data []byte) *httptest.ResponseRecorder {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if fieldName != "" {
+		part, err := mw.CreateFormFile(fieldName, filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatalf("write multipart data: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://example.com"+target, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("X-CSRF-Token", e.cookie.Value)
+	req.AddCookie(e.cookie)
+	rr := httptest.NewRecorder()
+	e.handler.ServeHTTP(rr, req)
+	return rr
 }
 
 func (e *apiEnv) doJSON(method, target, body string) *httptest.ResponseRecorder {
@@ -441,5 +475,361 @@ func TestHTMLRoutesBackwardsCompatibilityAndCSRFMeta(t *testing.T) {
 	apiRR := env.doJSON(http.MethodGet, "/api/defects", "")
 	if apiRR.Code != http.StatusOK || !strings.Contains(apiRR.Body.String(), "Legacy HTML form defect") {
 		t.Fatalf("HTML-created defect not returned by API: %d %s", apiRR.Code, apiRR.Body.String())
+	}
+}
+
+func TestAPIV2FieldsFiltersAndSummary(t *testing.T) {
+	env := newAPIEnv(t)
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	today := time.Now().UTC().Format("2006-01-02")
+
+	// Create defect with V2 fields.
+	rr := env.doJSON(http.MethodPost, "/api/defects", `{"title":"Exposed wire","location":"Level 3","priority":"High","category":"Electrical","assignee":"Elena Vance","due_date":"`+yesterday+`"}`)
+	if rr.Code != http.StatusCreated {
+		t.Fatalf("POST V2 defect: %d %s", rr.Code, rr.Body.String())
+	}
+	var createResp struct {
+		Defect  model.Defect  `json:"defect"`
+		Summary model.Summary `json:"summary"`
+	}
+	if err := json.Unmarshal(rr.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("unmarshal create V2: %v", err)
+	}
+	if createResp.Defect.Category != "Electrical" || createResp.Defect.Assignee != "Elena Vance" ||
+		createResp.Defect.DueDate != yesterday || !createResp.Defect.Overdue || createResp.Defect.PhotoCount != 0 {
+		t.Fatalf("unexpected created V2 defect: %+v", createResp.Defect)
+	}
+	if createResp.Summary.HighOpen != 1 || createResp.Summary.Overdue != 1 {
+		t.Fatalf("unexpected V2 summary: %+v", createResp.Summary)
+	}
+
+	// Omitted category defaults to General; due today is not overdue.
+	rr2 := env.doJSON(http.MethodPost, "/api/defects", `{"title":"Paint scuff","location":"Hallway","priority":"Low","due_date":"`+today+`"}`)
+	if rr2.Code != http.StatusCreated {
+		t.Fatalf("POST default category: %d %s", rr2.Code, rr2.Body.String())
+	}
+	if err := json.Unmarshal(rr2.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("unmarshal create 2: %v", err)
+	}
+	if createResp.Defect.Category != "General" || createResp.Defect.Overdue {
+		t.Fatalf("unexpected default category/overdue: %+v", createResp.Defect)
+	}
+
+	// Filter by category, overdue, and q matching assignee.
+	var listResp struct {
+		Defects []model.Defect `json:"defects"`
+		Summary model.Summary  `json:"summary"`
+	}
+	for _, tc := range []struct {
+		query     string
+		wantCount int
+	}{
+		{"/api/defects?category=Electrical", 1},
+		{"/api/defects?overdue=true", 1},
+		{"/api/defects?overdue=1", 1},
+		{"/api/defects?overdue=false", 2},
+		{"/api/defects?overdue=0", 2},
+		{"/api/defects?q=elena", 1},
+	} {
+		rec := env.doJSON(http.MethodGet, tc.query, "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", tc.query, rec.Code, rec.Body.String())
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &listResp); err != nil {
+			t.Fatalf("unmarshal %s: %v", tc.query, err)
+		}
+		if len(listResp.Defects) != tc.wantCount {
+			t.Fatalf("GET %s len=%d, want %d", tc.query, len(listResp.Defects), tc.wantCount)
+		}
+	}
+
+	// Invalid V2 filters -> 400 bad_request.
+	for _, bad := range []string{
+		"/api/defects?category=InvalidTrade",
+		"/api/defects?overdue=maybe",
+		"/api/defects?overdue=yes",
+	} {
+		assertAPIError(t, env.doJSON(http.MethodGet, bad, ""), http.StatusBadRequest, "bad_request")
+	}
+
+	// PATCH rejects empty category (422) and clears due_date/assignee on "".
+	assertAPIError(t, env.doJSON(http.MethodPatch, "/api/defects/1", `{"category":""}`), http.StatusUnprocessableEntity, "validation_error")
+	assertAPIError(t, env.doJSON(http.MethodPatch, "/api/defects/1", `{"due_date":"2026-02-29"}`), http.StatusUnprocessableEntity, "validation_error")
+	patchRR := env.doJSON(http.MethodPatch, "/api/defects/1", `{"category":"Safety","assignee":"","due_date":""}`)
+	if patchRR.Code != http.StatusOK {
+		t.Fatalf("PATCH clear V2 fields: %d %s", patchRR.Code, patchRR.Body.String())
+	}
+	if err := json.Unmarshal(patchRR.Body.Bytes(), &createResp); err != nil {
+		t.Fatalf("unmarshal patch V2: %v", err)
+	}
+	if createResp.Defect.Category != "Safety" || createResp.Defect.Assignee != "" || createResp.Defect.DueDate != "" || createResp.Defect.Overdue {
+		t.Fatalf("unexpected patched V2 defect: %+v", createResp.Defect)
+	}
+	if createResp.Summary.Overdue != 0 || createResp.Summary.HighOpen != 1 {
+		t.Fatalf("unexpected summary after clearing due_date: %+v", createResp.Summary)
+	}
+}
+
+func TestAPIExportCSVAndFormulaInjection(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+
+	// Seed defects with formula-injection prefixes (=, +, -, @, \t, \r) and RFC 4180 special chars.
+	_, err := env.repo.Create(ctx, model.Defect{
+		Title:       `=HYPERLINK("http://evil","click")`,
+		Location:    `+123, "East" Wing`,
+		Description: "\tindented\nline2",
+		Priority:    "High",
+		Category:    "Safety",
+		Assignee:    "@admin",
+		DueDate:     yesterday,
+	})
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	_, err = env.repo.Create(ctx, model.Defect{
+		Title:       `-2+3`,
+		Location:    `Normal room`,
+		Description: "plain",
+		Priority:    "Low",
+		Category:    "General",
+		Assignee:    "Bob",
+	})
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+
+	// Route precedence: GET /api/defects/export.csv must NOT be captured by /api/defects/{id}.
+	rr := env.doJSON(http.MethodGet, "/api/defects/export.csv", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects/export.csv: %d %s", rr.Code, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); !strings.HasPrefix(ct, "text/csv") {
+		t.Fatalf("Content-Type = %q, want text/csv", ct)
+	}
+	if cd := rr.Header().Get("Content-Disposition"); cd != `attachment; filename="siteinspect-defects.csv"` {
+		t.Fatalf("Content-Disposition = %q", cd)
+	}
+
+	rows, err := csv.NewReader(strings.NewReader(rr.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v\nbody:\n%s", err, rr.Body.String())
+	}
+	if len(rows) != 3 {
+		t.Fatalf("CSV row count = %d, want 3 (header + 2 rows)", len(rows))
+	}
+	wantHeader := []string{"ID", "Title", "Location", "Category", "Priority", "Status", "Assignee", "DueDate", "Overdue", "Description", "PhotoCount", "CreatedAt", "UpdatedAt"}
+	for i, h := range wantHeader {
+		if rows[0][i] != h {
+			t.Fatalf("header[%d] = %q, want %q (full: %v)", i, rows[0][i], h, rows[0])
+		}
+	}
+
+	// Ordered id DESC: rows[1] is defect 2 (-2+3), rows[2] is defect 1 (=HYPERLINK...).
+	if !strings.HasPrefix(rows[1][1], "'-2+3") {
+		t.Fatalf("expected '-' formula prefix escaped, got %q", rows[1][1])
+	}
+	if !strings.HasPrefix(rows[2][1], "'=HYPERLINK") {
+		t.Fatalf("expected '=' formula prefix escaped, got %q", rows[2][1])
+	}
+	if !strings.HasPrefix(rows[2][2], "'+123") {
+		t.Fatalf("expected '+' formula prefix escaped, got %q", rows[2][2])
+	}
+	if rows[2][6] != "'@admin" {
+		t.Fatalf("expected '@' formula prefix escaped, got %q", rows[2][6])
+	}
+	if !strings.HasPrefix(rows[2][9], "'\tindented") {
+		t.Fatalf("expected tab formula prefix escaped, got %q", rows[2][9])
+	}
+	if rows[2][8] != "true" {
+		t.Fatalf("expected overdue=true in CSV, got %q", rows[2][8])
+	}
+
+	// Filtered export.
+	filteredRR := env.doJSON(http.MethodGet, "/api/defects/export.csv?category=Safety&overdue=true", "")
+	if filteredRR.Code != http.StatusOK {
+		t.Fatalf("filtered CSV: %d %s", filteredRR.Code, filteredRR.Body.String())
+	}
+	fRows, err := csv.NewReader(strings.NewReader(filteredRR.Body.String())).ReadAll()
+	if err != nil || len(fRows) != 2 {
+		t.Fatalf("filtered CSV rows = %d (err %v), want 2", len(fRows), err)
+	}
+
+	// Invalid filter returns 400 JSON error envelope.
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/export.csv?overdue=invalid", ""), http.StatusBadRequest, "bad_request")
+}
+
+func TestAPIPhotosUploadStreamDeleteAndDefectCleanup(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+
+	id1, err := env.repo.Create(ctx, model.Defect{Title: "Slab crack", Location: "L1", Priority: "High", Category: "Structural"})
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	id2, err := env.repo.Create(ctx, model.Defect{Title: "Pipe drip", Location: "L2", Priority: "Low", Category: "Plumbing"})
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+
+	// Empty photos list returns [] (never null).
+	listRR := env.doJSON(http.MethodGet, "/api/defects/1/photos", "")
+	if listRR.Code != http.StatusOK || strings.Contains(listRR.Body.String(), `"photos":null`) {
+		t.Fatalf("GET empty photos: %d %s", listRR.Code, listRR.Body.String())
+	}
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/abc/photos", ""), http.StatusBadRequest, "bad_request")
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/999/photos", ""), http.StatusNotFound, "not_found")
+
+	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D}
+	webpBytes := []byte{'R', 'I', 'F', 'F', 0x24, 0x00, 0x00, 0x00, 'W', 'E', 'B', 'P', 'V', 'P', '8', ' '}
+
+	// Upload JPEG to defect 1.
+	up1 := env.doMultipart(t, "/api/defects/1/photos", "photo", "crack.jpg", jpegBytes)
+	if up1.Code != http.StatusCreated {
+		t.Fatalf("POST jpeg photo: %d %s", up1.Code, up1.Body.String())
+	}
+	assertJSONContentType(t, up1)
+	if strings.Contains(up1.Body.String(), "storage_name") {
+		t.Fatalf("storage_name must not be exposed in JSON: %s", up1.Body.String())
+	}
+	var photoResp struct {
+		Photo model.Photo `json:"photo"`
+	}
+	if err := json.Unmarshal(up1.Body.Bytes(), &photoResp); err != nil {
+		t.Fatalf("unmarshal photo resp: %v", err)
+	}
+	if photoResp.Photo.ID != 1 || photoResp.Photo.DefectID != int(id1) || photoResp.Photo.ContentType != "image/jpeg" ||
+		photoResp.Photo.URL != "/api/defects/1/photos/1" {
+		t.Fatalf("unexpected photo resp: %+v", photoResp.Photo)
+	}
+	if loc := up1.Header().Get("Location"); loc != "/api/defects/1/photos/1" {
+		t.Fatalf("Location = %q, want /api/defects/1/photos/1", loc)
+	}
+
+	// Upload PNG to defect 1 and WebP to defect 2.
+	up2 := env.doMultipart(t, "/api/defects/1/photos", "photo", "slab.png", pngBytes)
+	if up2.Code != http.StatusCreated {
+		t.Fatalf("POST png photo: %d %s", up2.Code, up2.Body.String())
+	}
+	up3 := env.doMultipart(t, "/api/defects/2/photos", "photo", "pipe.webp", webpBytes)
+	if up3.Code != http.StatusCreated {
+		t.Fatalf("POST webp photo: %d %s", up3.Code, up3.Body.String())
+	}
+
+	// Stream photo binary with required security headers.
+	streamRR := env.doJSON(http.MethodGet, "/api/defects/1/photos/1", "")
+	if streamRR.Code != http.StatusOK {
+		t.Fatalf("GET photo binary: %d %s", streamRR.Code, streamRR.Body.String())
+	}
+	if !bytes.Equal(streamRR.Body.Bytes(), jpegBytes) {
+		t.Fatalf("streamed bytes mismatch")
+	}
+	if ct := streamRR.Header().Get("Content-Type"); ct != "image/jpeg" {
+		t.Fatalf("photo Content-Type = %q, want image/jpeg", ct)
+	}
+	if cd := streamRR.Header().Get("Content-Disposition"); cd != "inline" {
+		t.Fatalf("photo Content-Disposition = %q, want inline", cd)
+	}
+	if nosniff := streamRR.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
+	if cc := streamRR.Header().Get("Cache-Control"); cc != "no-store" {
+		t.Fatalf("Cache-Control = %q, want no-store", cc)
+	}
+
+	// Cross-defect photo access returns 404.
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/2/photos/1", ""), http.StatusNotFound, "not_found")
+	assertAPIError(t, env.doJSON(http.MethodDelete, "/api/defects/2/photos/1", ""), http.StatusNotFound, "not_found")
+
+	// Reject wrong Content-Type (415), invalid MIME / empty file (422), oversized file >5 MiB (413).
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/photos", `{}`), http.StatusUnsupportedMediaType, "unsupported_media_type")
+	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "xss.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)), http.StatusUnprocessableEntity, "validation_error")
+	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "empty.jpg", nil), http.StatusUnprocessableEntity, "validation_error")
+	over5MB := make([]byte, 5*1024*1024+1)
+	copy(over5MB, jpegBytes)
+	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "big.jpg", over5MB), http.StatusRequestEntityTooLarge, "payload_too_large")
+
+	// Delete single photo -> 204 and file removed from disk (2 files remain: photo 2 and photo 3).
+	delPhoto := env.doJSON(http.MethodDelete, "/api/defects/1/photos/1", "")
+	if delPhoto.Code != http.StatusNoContent {
+		t.Fatalf("DELETE photo 1: %d %s", delPhoto.Code, delPhoto.Body.String())
+	}
+	entries, err := os.ReadDir(env.uploadsDir)
+	if err != nil || len(entries) != 2 {
+		t.Fatalf("expected 2 files in uploadsDir after deleting 1 of 3, got %d (err %v)", len(entries), err)
+	}
+
+	// Delete defect 1 -> removes defect 1's remaining photo file; defect 2's file stays on disk.
+	delDefect := env.doJSON(http.MethodDelete, "/api/defects/1", "")
+	if delDefect.Code != http.StatusNoContent {
+		t.Fatalf("DELETE defect 1: %d %s", delDefect.Code, delDefect.Body.String())
+	}
+	entries, err = os.ReadDir(env.uploadsDir)
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("expected 1 file left in uploadsDir after deleting defect 1, got %d (err %v)", len(entries), err)
+	}
+	_ = id2
+}
+
+func TestAPINotesAndAutoStatusChange(t *testing.T) {
+	env := newAPIEnv(t)
+	if _, err := env.repo.Create(context.Background(), model.Defect{Title: "Loose duct", Location: "Mech 2", Priority: "Medium", Category: "HVAC"}); err != nil {
+		t.Fatalf("seed: %v", err)
+	}
+
+	// Empty notes list returns [] (never null).
+	rr := env.doJSON(http.MethodGet, "/api/defects/1/notes", "")
+	if rr.Code != http.StatusOK || strings.Contains(rr.Body.String(), `"notes":null`) {
+		t.Fatalf("GET empty notes: %d %s", rr.Code, rr.Body.String())
+	}
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/999/notes", ""), http.StatusNotFound, "not_found")
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/abc/notes", ""), http.StatusBadRequest, "bad_request")
+
+	// Create note with omitted author -> defaults to "Inspector".
+	n1RR := env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"Checked hanger brackets"}`)
+	if n1RR.Code != http.StatusCreated {
+		t.Fatalf("POST note 1: %d %s", n1RR.Code, n1RR.Body.String())
+	}
+	var noteResp struct {
+		Note model.Note `json:"note"`
+	}
+	if err := json.Unmarshal(n1RR.Body.Bytes(), &noteResp); err != nil {
+		t.Fatalf("unmarshal note 1: %v", err)
+	}
+	if noteResp.Note.Author != "Inspector" || noteResp.Note.Kind != "comment" || noteResp.Note.Body != "Checked hanger brackets" {
+		t.Fatalf("unexpected note 1: %+v", noteResp.Note)
+	}
+
+	// Unknown JSON field -> 400; blank body or too-long author -> 422; missing defect -> 404.
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"hi","extra":1}`), http.StatusBadRequest, "bad_request")
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"   "}`), http.StatusUnprocessableEntity, "validation_error")
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"author":"`+strings.Repeat("a", 81)+`","body":"hi"}`), http.StatusUnprocessableEntity, "validation_error")
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/999/notes", `{"body":"hi"}`), http.StatusNotFound, "not_found")
+
+	// PATCH changing status appends a status_change audit note; PATCH with same status does not.
+	if rec := env.doJSON(http.MethodPatch, "/api/defects/1", `{"status":"In progress"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH status: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := env.doJSON(http.MethodPatch, "/api/defects/1", `{"status":"In progress"}`); rec.Code != http.StatusOK {
+		t.Fatalf("PATCH same status: %d %s", rec.Code, rec.Body.String())
+	}
+
+	listRR := env.doJSON(http.MethodGet, "/api/defects/1/notes", "")
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("GET notes: %d %s", listRR.Code, listRR.Body.String())
+	}
+	var notesResp struct {
+		Notes []model.Note `json:"notes"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &notesResp); err != nil {
+		t.Fatalf("unmarshal notes: %v", err)
+	}
+	if len(notesResp.Notes) != 2 {
+		t.Fatalf("expected 2 notes (1 comment + 1 status_change), got %d: %+v", len(notesResp.Notes), notesResp.Notes)
+	}
+	if notesResp.Notes[0].Kind != "comment" || notesResp.Notes[1].Kind != "status_change" {
+		t.Fatalf("unexpected notes order/kinds: %+v", notesResp.Notes)
 	}
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"siteinspect/internal/model"
 )
@@ -24,21 +25,27 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 1 {
-		t.Fatalf("user_version = %d, want 1", version)
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
 	}
 
 	cols := testTableColumns(t, repo.db, "defects")
-	for _, want := range []string{"id", "title", "location", "description", "priority", "status", "created_at", "updated_at"} {
+	for _, want := range []string{"id", "title", "location", "description", "priority", "status", "category", "assignee", "due_date", "created_at", "updated_at"} {
 		if !cols[want] {
 			t.Fatalf("missing column %q in defects table (have %v)", want, cols)
 		}
 	}
 
 	indexed := testIndexedColumns(t, repo.db, "defects")
-	for _, want := range []string{"status", "priority"} {
+	for _, want := range []string{"status", "priority", "category", "due_date"} {
 		if !indexed[want] {
 			t.Fatalf("missing index on column %q (indexed: %v)", want, indexed)
+		}
+	}
+
+	for _, table := range []string{"defect_photos", "defect_notes"} {
+		if !testTableExists(t, repo.db, table) {
+			t.Fatalf("missing table %q", table)
 		}
 	}
 }
@@ -81,9 +88,9 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 1 {
+	if version != 2 {
 		repo.Close()
-		t.Fatalf("user_version = %d, want 1", version)
+		t.Fatalf("user_version = %d, want 2", version)
 	}
 
 	ctx := context.Background()
@@ -92,7 +99,8 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("GetByID(1): %v", err)
 	}
-	if d1.Title != "Legacy crack" || d1.Description != "" || d1.CreatedAt != "2025-01-15 10:00:00" || d1.UpdatedAt != "2025-01-15 10:00:00" {
+	if d1.Title != "Legacy crack" || d1.Description != "" || d1.Category != "General" || d1.Assignee != "" || d1.DueDate != "" ||
+		d1.CreatedAt != "2025-01-15 10:00:00" || d1.UpdatedAt != "2025-01-15 10:00:00" {
 		repo.Close()
 		t.Fatalf("unexpected migrated row 1: %+v", d1)
 	}
@@ -401,4 +409,323 @@ func testIndexedColumns(t *testing.T, db *sql.DB, table string) map[string]bool 
 		infoRows.Close()
 	}
 	return cols
+}
+
+func testTableExists(t *testing.T, db *sql.DB, table string) bool {
+	t.Helper()
+	var name string
+	err := db.QueryRow("SELECT name FROM sqlite_master WHERE type = 'table' AND name = ?", table).Scan(&name)
+	return err == nil && name == table
+}
+
+func TestOpenV1DatabaseMigrationToV2(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v1.db")
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	v1Schema := `
+CREATE TABLE defects (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160),
+    location TEXT NOT NULL CHECK (length(location) BETWEEN 1 AND 160),
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'Medium' CHECK (priority IN ('Low', 'Medium', 'High')),
+    status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'In progress', 'Resolved')),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX idx_defects_status ON defects(status);
+CREATE INDEX idx_defects_priority ON defects(priority);
+INSERT INTO defects (id, title, location, description, priority, status, created_at, updated_at) VALUES
+    (1, 'V1 defect', 'Tower A', 'Existing note', 'High', 'Open', '2026-01-10 09:00:00', '2026-01-10 09:00:00');
+PRAGMA user_version = 1;
+`
+	if _, err := raw.Exec(v1Schema); err != nil {
+		raw.Close()
+		t.Fatalf("seed v1 db: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	repo, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open v1 db: %v", err)
+	}
+	defer repo.Close()
+
+	var version int
+	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 2 {
+		t.Fatalf("user_version = %d, want 2", version)
+	}
+
+	d, err := repo.GetByID(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetByID(1): %v", err)
+	}
+	if d.Title != "V1 defect" || d.Description != "Existing note" || d.Category != "General" || d.Assignee != "" || d.DueDate != "" || d.PhotoCount != 0 || d.Overdue {
+		t.Fatalf("unexpected migrated v1 defect: %+v", d)
+	}
+}
+
+func TestRepositoryV2FieldsFilteringAndSummary(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "v2.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+	today := time.Now().UTC().Format("2006-01-02")
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+	tomorrow := time.Now().UTC().AddDate(0, 0, 1).Format("2006-01-02")
+
+	id1, err := repo.Create(ctx, model.Defect{
+		Title:       "Exposed conduit",
+		Location:    "Level 03",
+		Description: "Needs junction cover",
+		Priority:    "High",
+		Category:    "Electrical",
+		Assignee:    "Elena Vance",
+		DueDate:     yesterday,
+	})
+	if err != nil {
+		t.Fatalf("create 1: %v", err)
+	}
+	id2, err := repo.Create(ctx, model.Defect{
+		Title:    "Rebar spacing",
+		Location: "Basement",
+		Priority: "High",
+		Category: "Structural",
+		Assignee: "Marcus Cole",
+		DueDate:  today,
+	})
+	if err != nil {
+		t.Fatalf("create 2: %v", err)
+	}
+	id3, err := repo.Create(ctx, model.Defect{
+		Title:    "Pipe flange leak",
+		Location: "Mechanical room",
+		Priority: "Medium",
+		Category: "Plumbing",
+		Assignee: "Samira Patel",
+		DueDate:  yesterday,
+	})
+	if err != nil {
+		t.Fatalf("create 3: %v", err)
+	}
+	if _, err := repo.Update(ctx, int(id3), model.DefectUpdate{Status: strPtr("Resolved")}); err != nil {
+		t.Fatalf("resolve 3: %v", err)
+	}
+	id4, err := repo.Create(ctx, model.Defect{
+		Title:    "Guardrail bolt",
+		Location: "Roof deck",
+		Priority: "Low",
+		Category: "Safety",
+		Assignee: "Elena Vance",
+		DueDate:  tomorrow,
+	})
+	if err != nil {
+		t.Fatalf("create 4: %v", err)
+	}
+
+	// Verify Overdue boundary: yesterday+Open => true; today+Open => false; yesterday+Resolved => false; tomorrow+Open => false.
+	d1, err := repo.GetByID(ctx, int(id1))
+	if err != nil {
+		t.Fatalf("GetByID(1): %v", err)
+	}
+	if !d1.Overdue || d1.Category != "Electrical" || d1.Assignee != "Elena Vance" || d1.DueDate != yesterday {
+		t.Fatalf("unexpected d1: %+v", d1)
+	}
+	d2, err := repo.GetByID(ctx, int(id2))
+	if err != nil {
+		t.Fatalf("GetByID(2): %v", err)
+	}
+	if d2.Overdue {
+		t.Fatalf("due today should not be overdue: %+v", d2)
+	}
+	d3, err := repo.GetByID(ctx, int(id3))
+	if err != nil {
+		t.Fatalf("GetByID(3): %v", err)
+	}
+	if d3.Overdue {
+		t.Fatalf("resolved defect should not be overdue: %+v", d3)
+	}
+	d4, err := repo.GetByID(ctx, int(id4))
+	if err != nil {
+		t.Fatalf("GetByID(4): %v", err)
+	}
+	if d4.Overdue {
+		t.Fatalf("future due_date should not be overdue: %+v", d4)
+	}
+
+	// Summary HighOpen & Overdue counts.
+	sum, err := repo.Summary(ctx)
+	if err != nil {
+		t.Fatalf("Summary: %v", err)
+	}
+	if sum.Total != 4 || sum.Open != 3 || sum.Resolved != 1 || sum.HighOpen != 2 || sum.Overdue != 1 {
+		t.Fatalf("unexpected summary: %+v", sum)
+	}
+
+	// Filter by category.
+	elec, err := repo.ListFiltered(ctx, model.DefectFilter{Category: "Electrical"})
+	if err != nil || len(elec) != 1 || elec[0].ID != int(id1) {
+		t.Fatalf("category filter got (%+v, %v), want id %d", elec, err, id1)
+	}
+
+	// Filter by overdue.
+	overdue, err := repo.ListFiltered(ctx, model.DefectFilter{Overdue: true})
+	if err != nil || len(overdue) != 1 || overdue[0].ID != int(id1) {
+		t.Fatalf("overdue filter got (%+v, %v), want id %d", overdue, err, id1)
+	}
+
+	// Search q matches assignee case-insensitively.
+	byAssignee, err := repo.ListFiltered(ctx, model.DefectFilter{Query: "elena vance"})
+	if err != nil || len(byAssignee) != 2 {
+		t.Fatalf("assignee search got (%d, %v), want 2", len(byAssignee), err)
+	}
+
+	// Update V2 fields (change category, clear assignee and due_date).
+	updated, err := repo.Update(ctx, int(id1), model.DefectUpdate{
+		Category: strPtr("HVAC"),
+		Assignee: strPtr(""),
+		DueDate:  strPtr(""),
+	})
+	if err != nil {
+		t.Fatalf("Update V2 fields: %v", err)
+	}
+	if updated.Category != "HVAC" || updated.Assignee != "" || updated.DueDate != "" || updated.Overdue {
+		t.Fatalf("unexpected updated V2 defect: %+v", updated)
+	}
+}
+
+func TestRepositoryPhotosNotesAndCascade(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "photos_notes.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+	id1, err := repo.Create(ctx, model.Defect{Title: "Wall crack", Location: "L1", Priority: "High", Category: "Structural"})
+	if err != nil {
+		t.Fatalf("create 1: %v", err)
+	}
+	id2, err := repo.Create(ctx, model.Defect{Title: "Loose tile", Location: "L2", Priority: "Low", Category: "Finishing"})
+	if err != nil {
+		t.Fatalf("create 2: %v", err)
+	}
+
+	// Empty lists are non-nil.
+	emptyPhotos, err := repo.ListPhotos(ctx, int(id1))
+	if err != nil || emptyPhotos == nil || len(emptyPhotos) != 0 {
+		t.Fatalf("empty ListPhotos = (%#v, %v)", emptyPhotos, err)
+	}
+	emptyNotes, err := repo.ListNotes(ctx, int(id1))
+	if err != nil || emptyNotes == nil || len(emptyNotes) != 0 {
+		t.Fatalf("empty ListNotes = (%#v, %v)", emptyNotes, err)
+	}
+
+	// Create photos for defect 1.
+	p1, err := repo.CreatePhoto(ctx, model.Photo{
+		DefectID:    int(id1),
+		StorageName: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg",
+		Filename:    "crack-1.jpg",
+		ContentType: "image/jpeg",
+		SizeBytes:   1024,
+	})
+	if err != nil {
+		t.Fatalf("CreatePhoto 1: %v", err)
+	}
+	if p1.ID <= 0 || p1.DefectID != int(id1) || p1.CreatedAt == "" {
+		t.Fatalf("unexpected created photo 1: %+v", p1)
+	}
+	p2, err := repo.CreatePhoto(ctx, model.Photo{
+		DefectID:    int(id1),
+		StorageName: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb.png",
+		Filename:    "crack-2.png",
+		ContentType: "image/png",
+		SizeBytes:   2048,
+	})
+	if err != nil {
+		t.Fatalf("CreatePhoto 2: %v", err)
+	}
+
+	// PhotoCount populated on GetByID and ListFiltered.
+	got1, err := repo.GetByID(ctx, int(id1))
+	if err != nil || got1.PhotoCount != 2 {
+		t.Fatalf("GetByID photo_count = %d (err %v), want 2", got1.PhotoCount, err)
+	}
+	listed, err := repo.ListFiltered(ctx, model.DefectFilter{Category: "Structural"})
+	if err != nil || len(listed) != 1 || listed[0].PhotoCount != 2 {
+		t.Fatalf("ListFiltered photo_count = %+v (err %v), want 2", listed, err)
+	}
+
+	// GetPhoto works for owning defect, returns ErrNotFound for another defect.
+	fetched, err := repo.GetPhoto(ctx, int(id1), p1.ID)
+	if err != nil || fetched.StorageName != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" {
+		t.Fatalf("GetPhoto = (%+v, %v)", fetched, err)
+	}
+	if _, err := repo.GetPhoto(ctx, int(id2), p1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-defect GetPhoto err = %v, want ErrNotFound", err)
+	}
+
+	// DeletePhoto works for owning defect and rejects cross-defect.
+	if _, err := repo.DeletePhoto(ctx, int(id2), p1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-defect DeletePhoto err = %v, want ErrNotFound", err)
+	}
+	deleted, err := repo.DeletePhoto(ctx, int(id1), p1.ID)
+	if err != nil || deleted.StorageName != "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.jpg" {
+		t.Fatalf("DeletePhoto = (%+v, %v)", deleted, err)
+	}
+	if _, err := repo.DeletePhoto(ctx, int(id1), p1.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeletePhoto err = %v, want ErrNotFound", err)
+	}
+
+	// Create notes and verify chronological oldest-first ordering (ORDER BY id ASC).
+	n1, err := repo.CreateNote(ctx, model.Note{
+		DefectID: int(id1),
+		Kind:     "comment",
+		Author:   "Elena",
+		Body:     "First observation",
+	})
+	if err != nil {
+		t.Fatalf("CreateNote 1: %v", err)
+	}
+	n2, err := repo.CreateNote(ctx, model.Note{
+		DefectID: int(id1),
+		Kind:     "status_change",
+		Author:   "System",
+		Body:     "Status changed from Open to In progress",
+	})
+	if err != nil {
+		t.Fatalf("CreateNote 2: %v", err)
+	}
+	notes, err := repo.ListNotes(ctx, int(id1))
+	if err != nil || len(notes) != 2 {
+		t.Fatalf("ListNotes = (%+v, %v), want 2", notes, err)
+	}
+	if notes[0].ID != n1.ID || notes[1].ID != n2.ID {
+		t.Fatalf("expected chronological id ASC (%d, %d), got (%d, %d)", n1.ID, n2.ID, notes[0].ID, notes[1].ID)
+	}
+
+	// Deleting defect cascades to defect_photos and defect_notes.
+	if err := repo.Delete(ctx, int(id1)); err != nil {
+		t.Fatalf("Delete defect 1: %v", err)
+	}
+	if _, err := repo.GetPhoto(ctx, int(id1), p2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected photo cascaded on defect delete, got err = %v", err)
+	}
+	var noteCount int
+	if err := repo.db.QueryRow("SELECT COUNT(*) FROM defect_notes WHERE defect_id = ?", id1).Scan(&noteCount); err != nil {
+		t.Fatalf("count cascaded notes: %v", err)
+	}
+	if noteCount != 0 {
+		t.Fatalf("expected 0 notes after cascade delete, got %d", noteCount)
+	}
 }
