@@ -28,14 +28,14 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 		t.Fatalf("user_version = %d, want 1", version)
 	}
 
-	cols := tableColumns(t, repo.db, "defects")
+	cols := testTableColumns(t, repo.db, "defects")
 	for _, want := range []string{"id", "title", "location", "description", "priority", "status", "created_at", "updated_at"} {
 		if !cols[want] {
 			t.Fatalf("missing column %q in defects table (have %v)", want, cols)
 		}
 	}
 
-	indexed := indexedColumns(t, repo.db, "defects")
+	indexed := testIndexedColumns(t, repo.db, "defects")
 	for _, want := range []string{"status", "priority"} {
 		if !indexed[want] {
 			t.Fatalf("missing index on column %q (indexed: %v)", want, indexed)
@@ -325,7 +325,7 @@ func TestRepositoryListCapOrderingAndSummary(t *testing.T) {
 	}
 }
 
-func tableColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
+func testTableColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
 	t.Helper()
 	rows, err := db.Query("PRAGMA table_info(" + table + ")")
 	if err != nil {
@@ -353,7 +353,7 @@ func tableColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
 	return cols
 }
 
-func indexedColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
+func testIndexedColumns(t *testing.T, db *sql.DB, table string) map[string]bool {
 	t.Helper()
 	rows, err := db.Query("PRAGMA index_list(" + table + ")")
 	if err != nil {
