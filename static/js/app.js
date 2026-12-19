@@ -3,6 +3,7 @@
 
   const STATUSES = ['Open', 'In progress', 'Resolved'];
   const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+  const ALLOWED_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
   const THEME_STORAGE_KEY = 'siteinspect-theme';
   const VIEW_STORAGE_KEY = 'siteinspect-view';
   const TOAST_DURATION_MS = 3500;
@@ -146,6 +147,9 @@
   const reportForm =
     document.getElementById('report-form') || document.getElementById('defect-form');
   const reportSubmit = document.getElementById('report-submit');
+  const reportPhotoDropzone = document.getElementById('report-photo-dropzone');
+  const reportPhotoInput = document.getElementById('report-photo-input');
+  const reportPhotoPreviews = document.getElementById('report-photo-previews');
   const formError = document.getElementById('form-error');
   const statusBanner =
     document.getElementById('status-banner') || document.getElementById('feedback-banner');
@@ -237,6 +241,8 @@
   const deleteClose = document.getElementById('delete-close');
 
   const defectsById = new Map();
+  let reportPhotoQueue = [];
+  let reportPhotoSeq = 0;
   let bannerTimer = null;
   let searchTimer = null;
   let activeController = null;
@@ -264,6 +270,22 @@
 
   function isSafePhotoURL(url) {
     return typeof url === 'string' && url.startsWith('/api/defects/');
+  }
+
+  function validatePhotoFile(file) {
+    if (!file) {
+      return 'Select a JPEG, PNG, or WebP image to upload.';
+    }
+    if (!ALLOWED_PHOTO_TYPES.has(file.type)) {
+      return (file.name || 'File') + ': only JPEG, PNG, or WebP images are allowed.';
+    }
+    if (file.size <= 0) {
+      return (file.name || 'File') + ' is empty.';
+    }
+    if (file.size > MAX_PHOTO_BYTES) {
+      return (file.name || 'File') + ' exceeds the 5 MiB size limit.';
+    }
+    return null;
   }
 
   function showInlineError(el, message) {
@@ -589,10 +611,18 @@
     }
     const photoCount = Number(defect.photo_count || 0);
     if (photoCount > 0) {
-      const photoPill = document.createElement('span');
-      photoPill.className = 'photo-pill';
+      const photoPill = document.createElement('button');
+      photoPill.type = 'button';
+      photoPill.className = 'photo-pill photo-pill-btn';
       photoPill.dataset.photoCount = String(photoCount);
       photoPill.textContent = photoCountLabel(photoCount);
+      photoPill.setAttribute(
+        'aria-label',
+        'View ' + photoCountLabel(photoCount) + ' for defect ' + formatRef(defect.id)
+      );
+      photoPill.addEventListener('click', () => {
+        openEditDialog(defect.id, { focusPhotos: true });
+      });
       obsTd.appendChild(photoPill);
     }
     tr.appendChild(obsTd);
@@ -769,10 +799,18 @@
 
     const photoCount = Number(defect.photo_count || 0);
     if (photoCount > 0) {
-      const photoPill = document.createElement('span');
-      photoPill.className = 'photo-pill';
+      const photoPill = document.createElement('button');
+      photoPill.type = 'button';
+      photoPill.className = 'photo-pill photo-pill-btn';
       photoPill.dataset.photoCount = String(photoCount);
       photoPill.textContent = photoCountLabel(photoCount);
+      photoPill.setAttribute(
+        'aria-label',
+        'View ' + photoCountLabel(photoCount) + ' for defect ' + formatRef(defect.id)
+      );
+      photoPill.addEventListener('click', () => {
+        openEditDialog(defect.id, { focusPhotos: true });
+      });
       meta.appendChild(photoPill);
     }
 
@@ -1021,7 +1059,140 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 6. Photo Upload (with Drag-and-Drop) & Lightbox
+  // 6. Report Form Photo Queue & Previews
+  // ---------------------------------------------------------------------------
+  function renderReportPhotoPreviews() {
+    if (!reportPhotoPreviews) return;
+    const fragment = document.createDocumentFragment();
+    for (const item of reportPhotoQueue) {
+      const card = document.createElement('div');
+      card.className = 'preview-item';
+      card.dataset.previewId = String(item.id);
+
+      const thumb = document.createElement('img');
+      thumb.className = 'preview-thumb';
+      thumb.src = item.objectUrl;
+      thumb.alt = item.file.name || 'Queued site photo';
+
+      const meta = document.createElement('div');
+      meta.className = 'preview-meta';
+
+      const nameEl = document.createElement('span');
+      nameEl.className = 'preview-name';
+      nameEl.textContent = item.file.name || 'photo';
+      nameEl.title = item.file.name || '';
+
+      const sizeEl = document.createElement('span');
+      sizeEl.className = 'preview-size';
+      sizeEl.textContent = formatBytes(item.file.size);
+
+      meta.appendChild(nameEl);
+      meta.appendChild(sizeEl);
+
+      const removeBtn = document.createElement('button');
+      removeBtn.type = 'button';
+      removeBtn.className = 'preview-remove';
+      removeBtn.textContent = '×';
+      removeBtn.setAttribute('aria-label', 'Remove ' + (item.file.name || 'photo'));
+      removeBtn.addEventListener('click', () => {
+        removeReportPhoto(item.id);
+      });
+
+      card.appendChild(thumb);
+      card.appendChild(meta);
+      card.appendChild(removeBtn);
+      fragment.appendChild(card);
+    }
+    reportPhotoPreviews.replaceChildren(fragment);
+  }
+
+  function addReportPhotos(fileList) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) return;
+
+    const errors = [];
+    for (const file of files) {
+      const errMsg = validatePhotoFile(file);
+      if (errMsg) {
+        errors.push(errMsg);
+        continue;
+      }
+      const objectUrl = URL.createObjectURL(file);
+      reportPhotoQueue.push({
+        id: ++reportPhotoSeq,
+        file,
+        objectUrl,
+      });
+    }
+
+    renderReportPhotoPreviews();
+
+    if (errors.length > 0) {
+      const combined = errors.join(' ');
+      showInlineError(formError, combined);
+      showToast(combined, 'error');
+    } else {
+      showInlineError(formError, '');
+    }
+  }
+
+  function removeReportPhoto(previewId) {
+    const idx = reportPhotoQueue.findIndex((item) => item.id === previewId);
+    if (idx === -1) return;
+    const [removed] = reportPhotoQueue.splice(idx, 1);
+    if (removed && removed.objectUrl) {
+      URL.revokeObjectURL(removed.objectUrl);
+    }
+    renderReportPhotoPreviews();
+  }
+
+  function clearReportPhotoQueue() {
+    for (const item of reportPhotoQueue) {
+      if (item && item.objectUrl) {
+        URL.revokeObjectURL(item.objectUrl);
+      }
+    }
+    reportPhotoQueue = [];
+    if (reportPhotoInput) {
+      reportPhotoInput.value = '';
+    }
+    renderReportPhotoPreviews();
+  }
+
+  if (reportPhotoInput) {
+    reportPhotoInput.addEventListener('change', () => {
+      addReportPhotos(reportPhotoInput.files);
+      reportPhotoInput.value = '';
+    });
+  }
+
+  if (reportPhotoDropzone) {
+    reportPhotoDropzone.addEventListener('dragenter', (e) => {
+      e.preventDefault();
+      reportPhotoDropzone.classList.add('is-dragover');
+    });
+
+    reportPhotoDropzone.addEventListener('dragover', (e) => {
+      e.preventDefault();
+      reportPhotoDropzone.classList.add('is-dragover');
+    });
+
+    reportPhotoDropzone.addEventListener('dragleave', (e) => {
+      if (e.relatedTarget && reportPhotoDropzone.contains(e.relatedTarget)) {
+        return;
+      }
+      reportPhotoDropzone.classList.remove('is-dragover');
+    });
+
+    reportPhotoDropzone.addEventListener('drop', (e) => {
+      e.preventDefault();
+      reportPhotoDropzone.classList.remove('is-dragover');
+      addReportPhotos(e.dataTransfer && e.dataTransfer.files);
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // 6b. Photo Upload (with Drag-and-Drop) & Lightbox
   // ---------------------------------------------------------------------------
   function openLightbox(url, filename) {
     if (!lightboxDialog || !lightboxImg || !isSafePhotoURL(url)) return false;
@@ -1065,13 +1236,23 @@
     });
   }
 
-  function updateSelectedPhotoName(file) {
+  function updateSelectedPhotoName(fileList) {
     if (!photoSelectedName) return;
-    if (!file) {
+    const files = Array.from(fileList || []);
+    if (files.length === 0) {
       photoSelectedName.textContent = '';
       return;
     }
-    photoSelectedName.textContent = file.name + ' (' + formatBytes(file.size) + ')';
+    if (files.length === 1) {
+      photoSelectedName.textContent = files[0].name + ' (' + formatBytes(files[0].size) + ')';
+      return;
+    }
+    let totalBytes = 0;
+    for (const file of files) {
+      totalBytes += Number(file.size) || 0;
+    }
+    photoSelectedName.textContent =
+      photoCountLabel(files.length) + ' selected (' + formatBytes(totalBytes) + ')';
   }
 
   function createPhotoCard(defectId, photo) {
@@ -1163,46 +1344,82 @@
     replaceDefectRow(defect);
   }
 
-  async function uploadPhotoFile(file) {
+  async function uploadPhotoFiles(fileList) {
     if (editingId === null) return;
     showInlineError(photosError, '');
 
-    if (!file) {
-      showInlineError(photosError, 'Select a JPEG, PNG, or WebP image to upload.');
+    const files = Array.from(fileList || []);
+    if (files.length === 0) {
+      showInlineError(photosError, 'Select one or more JPEG, PNG, or WebP images to upload.');
       return;
     }
-    if (file.size > MAX_PHOTO_BYTES) {
-      showInlineError(photosError, 'Photo must be 5 MB or smaller.');
+
+    const validFiles = [];
+    const errors = [];
+    for (const file of files) {
+      const errMsg = validatePhotoFile(file);
+      if (errMsg) {
+        errors.push(errMsg);
+      } else {
+        validFiles.push(file);
+      }
+    }
+
+    if (validFiles.length === 0) {
+      const msg = errors.join(' ');
+      showInlineError(photosError, msg);
+      showToast(msg, 'error');
       return;
     }
 
     const id = editingId;
-    const formData = new FormData();
-    formData.append('photo', file);
-
     if (photoUploadBtn) photoUploadBtn.disabled = true;
 
+    let uploadedCount = 0;
     try {
-      const data = await apiFetch('/api/defects/' + id + '/photos', {
-        method: 'POST',
-        body: formData,
-      });
+      for (const file of validFiles) {
+        if (editingId !== id) return;
+        const formData = new FormData();
+        formData.append('photo', file);
+        try {
+          const data = await apiFetch('/api/defects/' + id + '/photos', {
+            method: 'POST',
+            body: formData,
+          });
+          if (editingId !== id) return;
+          if (data && data.photo && photosGallery) {
+            const empty = photosGallery.querySelector('.modal-empty');
+            if (empty) empty.remove();
+            photosGallery.appendChild(createPhotoCard(id, data.photo));
+            const total = photosGallery.querySelectorAll('.photo-card').length;
+            if (photosCount) photosCount.textContent = String(total);
+            syncDefectPhotoCount(id, total);
+          }
+          uploadedCount++;
+        } catch (err) {
+          const errMsg = (err && err.message) || 'Unable to upload ' + (file.name || 'photo') + '.';
+          errors.push(errMsg);
+        }
+      }
+
       if (editingId !== id) return;
       if (photoInput) photoInput.value = '';
       updateSelectedPhotoName(null);
-      if (data && data.photo && photosGallery) {
-        const empty = photosGallery.querySelector('.modal-empty');
-        if (empty) empty.remove();
-        photosGallery.appendChild(createPhotoCard(id, data.photo));
-        const total = photosGallery.querySelectorAll('.photo-card').length;
-        if (photosCount) photosCount.textContent = String(total);
-        syncDefectPhotoCount(id, total);
+
+      if (errors.length > 0) {
+        const msg =
+          uploadedCount > 0
+            ? photoCountLabel(uploadedCount) + ' uploaded, but ' + errors.join(' ')
+            : errors.join(' ');
+        showInlineError(photosError, msg);
+        showToast(msg, 'error');
+      } else if (uploadedCount > 0) {
+        const msg =
+          uploadedCount === 1
+            ? 'Site photo uploaded.'
+            : uploadedCount + ' site photos uploaded.';
+        showToast(msg, 'success');
       }
-      showToast('Site photo uploaded.', 'success');
-    } catch (err) {
-      const msg = (err && err.message) || 'Unable to upload photo.';
-      showInlineError(photosError, msg);
-      showToast(msg, 'error');
     } finally {
       if (photoUploadBtn) photoUploadBtn.disabled = false;
     }
@@ -1245,8 +1462,7 @@
 
   if (photoInput) {
     photoInput.addEventListener('change', () => {
-      const file = photoInput.files ? photoInput.files[0] : null;
-      updateSelectedPhotoName(file);
+      updateSelectedPhotoName(photoInput.files);
     });
   }
 
@@ -1271,10 +1487,10 @@
     photoDropzone.addEventListener('drop', (e) => {
       e.preventDefault();
       photoDropzone.classList.remove('is-dragover');
-      const file = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files[0] : null;
-      if (!file) return;
-      updateSelectedPhotoName(file);
-      uploadPhotoFile(file);
+      const files = e.dataTransfer && e.dataTransfer.files ? e.dataTransfer.files : null;
+      if (!files || files.length === 0) return;
+      updateSelectedPhotoName(files);
+      uploadPhotoFiles(files);
     });
   }
 
@@ -1386,7 +1602,7 @@
   // ---------------------------------------------------------------------------
   // Modals (Edit & Delete)
   // ---------------------------------------------------------------------------
-  function openEditDialog(id) {
+  function openEditDialog(id, options) {
     const defect = defectsById.get(id);
     if (!defect || !editDialog) return;
     editingId = id;
@@ -1414,7 +1630,11 @@
     if (!editDialog.open) {
       editDialog.showModal();
     }
-    if (editTitle) editTitle.focus();
+    if (options && options.focusPhotos && photosGallery) {
+      photosGallery.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    } else if (editTitle) {
+      editTitle.focus();
+    }
     loadModalDetails(id);
   }
 
@@ -1478,16 +1698,64 @@
           method: 'POST',
           body: payload,
         });
+        const createdId = data && data.defect ? data.defect.id : null;
+        const createdRef = createdId ? formatRef(createdId) : '';
+        const queuedFiles = reportPhotoQueue.map((item) => item.file);
+
+        let uploadedCount = 0;
+        let failedCount = 0;
+        if (createdId && queuedFiles.length > 0) {
+          for (const file of queuedFiles) {
+            const formData = new FormData();
+            formData.append('photo', file);
+            try {
+              await apiFetch('/api/defects/' + createdId + '/photos', {
+                method: 'POST',
+                body: formData,
+              });
+              uploadedCount++;
+            } catch (_) {
+              failedCount++;
+            }
+          }
+        }
+
         reportForm.reset();
         if (priorityInput) priorityInput.value = 'Medium';
         if (categoryInput) categoryInput.value = 'General';
+        clearReportPhotoQueue();
+
         if (data && data.summary) {
           renderSummary(data.summary);
         }
-        const createdRef = data && data.defect ? formatRef(data.defect.id) : '';
-        const msg = 'Defect ' + createdRef + ' reported.';
-        showBanner(msg, 'success');
-        showToast(msg, 'success');
+
+        if (failedCount > 0) {
+          const msg =
+            uploadedCount > 0
+              ? 'Defect ' +
+                createdRef +
+                ' created with ' +
+                photoCountLabel(uploadedCount) +
+                ', but ' +
+                failedCount +
+                ' failed to upload.'
+              : 'Defect ' +
+                createdRef +
+                ' created, but ' +
+                photoCountLabel(failedCount) +
+                ' failed to upload.';
+          showBanner(msg, 'error');
+          showToast(msg, 'error');
+        } else if (uploadedCount > 0) {
+          const msg =
+            'Defect ' + createdRef + ' created with ' + photoCountLabel(uploadedCount) + '.';
+          showBanner(msg, 'success');
+          showToast(msg, 'success');
+        } else {
+          const msg = 'Defect ' + createdRef + ' created.';
+          showBanner(msg, 'success');
+          showToast(msg, 'success');
+        }
         await loadDefects();
       } catch (err) {
         const msg = (err && err.message) || 'Unable to save defect.';
@@ -1609,8 +1877,7 @@
   if (photoUploadForm) {
     photoUploadForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      const file = photoInput && photoInput.files ? photoInput.files[0] : null;
-      await uploadPhotoFile(file);
+      await uploadPhotoFiles(photoInput && photoInput.files);
     });
   }
 

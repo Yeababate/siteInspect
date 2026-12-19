@@ -139,7 +139,7 @@ func TestCSPHeaderIncludesScriptAndConnectSelf(t *testing.T) {
 	}), "http://example.com", "", "")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
-	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 	if got := rr.Header().Get("Content-Security-Policy"); got != want {
 		t.Fatalf("CSP = %q, want %q", got, want)
 	}
