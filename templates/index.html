@@ -3,8 +3,10 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="csrf-token" content="{{.CSRF}}">
     <title>Overview — SiteInspect</title>
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/app.js" defer></script>
   </head>
   <body>
     <header class="nav wrap">
@@ -57,8 +59,8 @@
               <p>{{.Location}}</p>
             </div>
             <div class="observation-meta">
-              <span class="badge">{{.Priority}} priority</span>
-              <span class="status-label">{{.Status}}</span>
+              <span class="badge" data-priority="{{.Priority}}">{{.Priority}} priority</span>
+              <span class="status-label" data-status="{{.Status}}">{{.Status}}</span>
             </div>
           </li>
           {{end}}
