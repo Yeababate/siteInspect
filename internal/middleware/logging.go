@@ -47,7 +47,7 @@ func RequestLog(next http.Handler) http.Handler {
 				}
 				slog.Error("request panic", "method", r.Method, "path", r.URL.Path, "error", failure)
 				if response.status == 0 {
-					http.Error(response, "Internal server error", http.StatusInternalServerError)
+					writeError(response, r, http.StatusInternalServerError, "internal_error", "Internal server error")
 				} else {
 					panic(http.ErrAbortHandler)
 				}

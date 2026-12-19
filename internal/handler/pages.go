@@ -51,7 +51,8 @@ func (p *Pages) Home(w http.ResponseWriter, r *http.Request) {
 	p.render(w, r, "index.html", http.StatusOK, struct {
 		Summary model.Summary
 		Recent  []model.Defect
-	}{summary, recent})
+		CSRF    string
+	}{summary, recent, middleware.Token(r)})
 }
 func (p *Pages) Defects(w http.ResponseWriter, r *http.Request) {
 	p.register(w, r, http.StatusOK, "", model.Defect{Priority: "Medium"})
@@ -63,7 +64,12 @@ func (p *Pages) CreateDefect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// CSRF middleware has already parsed the bounded form body.
-	defect := model.Defect{Title: r.PostForm.Get("title"), Location: r.PostForm.Get("location"), Priority: r.PostForm.Get("priority")}
+	defect := model.Defect{
+		Title:       r.PostForm.Get("title"),
+		Location:    r.PostForm.Get("location"),
+		Description: r.PostForm.Get("description"),
+		Priority:    r.PostForm.Get("priority"),
+	}
 	id, err := p.defects.Create(r.Context(), defect)
 	if errors.Is(err, service.ErrValidation) {
 		p.register(w, r, http.StatusUnprocessableEntity, err.Error(), defect)
