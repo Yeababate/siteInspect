@@ -20,6 +20,7 @@ type Pages struct {
 }
 type registerData struct {
 	Defects []model.Defect
+	Summary model.Summary
 	CSRF    string
 	Error   string
 	Values  model.Defect
@@ -55,7 +56,7 @@ func (p *Pages) Home(w http.ResponseWriter, r *http.Request) {
 	}{summary, recent, middleware.Token(r)})
 }
 func (p *Pages) Defects(w http.ResponseWriter, r *http.Request) {
-	p.register(w, r, http.StatusOK, "", model.Defect{Priority: "Medium"})
+	p.register(w, r, http.StatusOK, "", model.Defect{Priority: "Medium", Category: "General"})
 }
 func (p *Pages) CreateDefect(w http.ResponseWriter, r *http.Request) {
 	mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
@@ -68,7 +69,10 @@ func (p *Pages) CreateDefect(w http.ResponseWriter, r *http.Request) {
 		Title:       r.PostForm.Get("title"),
 		Location:    r.PostForm.Get("location"),
 		Description: r.PostForm.Get("description"),
+		Category:    r.PostForm.Get("category"),
 		Priority:    r.PostForm.Get("priority"),
+		Assignee:    r.PostForm.Get("assignee"),
+		DueDate:     r.PostForm.Get("due_date"),
 	}
 	id, err := p.defects.Create(r.Context(), defect)
 	if errors.Is(err, service.ErrValidation) {
@@ -90,7 +94,13 @@ func (p *Pages) register(w http.ResponseWriter, r *http.Request, status int, mes
 		http.Error(w, "Unable to load defects", http.StatusInternalServerError)
 		return
 	}
-	p.render(w, r, "defects.html", status, registerData{Defects: defects, CSRF: middleware.Token(r), Error: message, Values: values})
+	summary, err := p.defects.Summary(r.Context())
+	if err != nil {
+		slog.Error("load summary failed", "error", err)
+		http.Error(w, "Unable to load defects", http.StatusInternalServerError)
+		return
+	}
+	p.render(w, r, "defects.html", status, registerData{Defects: defects, Summary: summary, CSRF: middleware.Token(r), Error: message, Values: values})
 }
 func (p *Pages) render(w http.ResponseWriter, r *http.Request, name string, status int, data any) {
 	var buffer bytes.Buffer
