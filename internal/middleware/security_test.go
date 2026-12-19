@@ -294,3 +294,109 @@ func TestAPIBodyLimitRateLimitAndPanicRecovery(t *testing.T) {
 		assertMiddlewareJSONError(t, rr, http.StatusInternalServerError, "internal_error")
 	})
 }
+
+func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
+	const origin = "http://example.com"
+
+	newHandler := func(onRead func(r *http.Request) int) (http.Handler, *http.Cookie) {
+		h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if onRead != nil {
+				w.WriteHeader(onRead(r))
+				return
+			}
+			w.WriteHeader(http.StatusNoContent)
+		}), origin, "", "")
+		get := httptest.NewRecorder()
+		h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, origin+"/api/summary", nil))
+		return h, get.Result().Cookies()[0]
+	}
+
+	t.Run("photo upload enforces CSRF, Origin, Sec-Fetch-Site, and multipart Content-Type", func(t *testing.T) {
+		h, cookie := newHandler(nil)
+
+		send := func(method, path, ct, orig, secFetch, csrf string) *httptest.ResponseRecorder {
+			req := httptest.NewRequest(method, origin+path, strings.NewReader("body"))
+			if ct != "" {
+				req.Header.Set("Content-Type", ct)
+			}
+			if orig != "" {
+				req.Header.Set("Origin", orig)
+			}
+			if secFetch != "" {
+				req.Header.Set("Sec-Fetch-Site", secFetch)
+			}
+			if csrf != "" {
+				req.Header.Set("X-CSRF-Token", csrf)
+			}
+			req.AddCookie(cookie)
+			rr := httptest.NewRecorder()
+			h.ServeHTTP(rr, req)
+			return rr
+		}
+
+		// Missing CSRF, bad Origin, cross-site Sec-Fetch-Site -> 403 JSON.
+		assertMiddlewareJSONError(t, send(http.MethodPost, "/api/defects/1/photos", "multipart/form-data; boundary=abc", origin, "", ""), http.StatusForbidden, "forbidden")
+		assertMiddlewareJSONError(t, send(http.MethodPost, "/api/defects/1/photos", "multipart/form-data; boundary=abc", "http://evil.example", "", cookie.Value), http.StatusForbidden, "forbidden")
+		assertMiddlewareJSONError(t, send(http.MethodPost, "/api/defects/1/photos", "multipart/form-data; boundary=abc", origin, "cross-site", cookie.Value), http.StatusForbidden, "forbidden")
+
+		// Wrong Content-Type on photo upload -> 415 JSON.
+		assertMiddlewareJSONError(t, send(http.MethodPost, "/api/defects/1/photos", "application/json", origin, "", cookie.Value), http.StatusUnsupportedMediaType, "unsupported_media_type")
+		assertMiddlewareJSONError(t, send(http.MethodPost, "/api/defects/1/photos", "", origin, "", cookie.Value), http.StatusUnsupportedMediaType, "unsupported_media_type")
+
+		// Non-exact-4-segment paths and non-POST methods must NOT get multipart exception.
+		for _, tc := range []struct {
+			method, path string
+		}{
+			{http.MethodPost, "/api/defects/1/extra/photos"},
+			{http.MethodPost, "/api/defects/photos"},
+			{http.MethodPost, "/api/defects//photos"},
+			{http.MethodPatch, "/api/defects/1/photos"},
+		} {
+			assertMiddlewareJSONError(t, send(tc.method, tc.path, "multipart/form-data; boundary=abc", origin, "", cookie.Value), http.StatusUnsupportedMediaType, "unsupported_media_type")
+		}
+
+		// Valid POST /api/defects/1/photos with multipart/form-data passes middleware.
+		okRR := send(http.MethodPost, "/api/defects/1/photos", "multipart/form-data; boundary=abc", origin, "same-origin", cookie.Value)
+		if okRR.Code != http.StatusNoContent {
+			t.Fatalf("valid photo upload middleware status = %d (%s), want 204", okRR.Code, okRR.Body.String())
+		}
+	})
+
+	t.Run("photo upload body limit allows >8 KiB and caps at 5 MiB + 64 KiB", func(t *testing.T) {
+		var lastMaxBytes bool
+		h, cookie := newHandler(func(r *http.Request) int {
+			_, err := io.ReadAll(r.Body)
+			var tooLarge *http.MaxBytesError
+			lastMaxBytes = errors.As(err, &tooLarge)
+			if lastMaxBytes {
+				return http.StatusRequestEntityTooLarge
+			}
+			return http.StatusNoContent
+		})
+
+		// 16 KiB body succeeds on photo upload route (exceeds 8 KiB JSON limit).
+		req16 := httptest.NewRequest(http.MethodPost, origin+"/api/defects/1/photos", bytes.NewReader(make([]byte, 16*1024)))
+		req16.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		req16.Header.Set("Origin", origin)
+		req16.Header.Set("X-CSRF-Token", cookie.Value)
+		req16.AddCookie(cookie)
+		rr16 := httptest.NewRecorder()
+		h.ServeHTTP(rr16, req16)
+		if rr16.Code != http.StatusNoContent || lastMaxBytes {
+			t.Fatalf("16 KiB photo upload got status=%d maxBytes=%v, want 204/false", rr16.Code, lastMaxBytes)
+		}
+
+		// 5 MiB + 64 KiB + 1 byte triggers MaxBytesError.
+		over := make([]byte, 5*1024*1024+64*1024+1)
+		reqOver := httptest.NewRequest(http.MethodPost, origin+"/api/defects/1/photos", bytes.NewReader(over))
+		reqOver.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		reqOver.Header.Set("Origin", origin)
+		reqOver.Header.Set("X-CSRF-Token", cookie.Value)
+		reqOver.AddCookie(cookie)
+		rrOver := httptest.NewRecorder()
+		h.ServeHTTP(rrOver, reqOver)
+		if rrOver.Code != http.StatusRequestEntityTooLarge || !lastMaxBytes {
+			t.Fatalf("oversized photo upload got status=%d maxBytes=%v, want 413/true", rrOver.Code, lastMaxBytes)
+		}
+	})
+}
