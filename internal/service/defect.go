@@ -2,8 +2,16 @@ package service
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -11,16 +19,31 @@ import (
 	"siteinspect/internal/repository"
 )
 
+const MaxPhotoBytes = 5 * 1024 * 1024
+
 var (
-	ErrValidation    = errors.New("Enter a title and location (1–160 characters each), an optional description (up to 1000 characters), and choose Low, Medium, or High priority. Control characters are not allowed.")
+	ErrValidation    = errors.New("Enter valid defect details. Title and location must be 1–160 characters, description up to 1000 characters, valid priority/category/assignee/due date, and no control characters.")
 	ErrNotFound      = repository.ErrNotFound
 	ErrInvalidFilter = errors.New("Invalid filter parameters.")
 	ErrEmptyUpdate   = errors.New("Provide at least one field to update.")
+	ErrFileTooLarge  = errors.New("Photo exceeds the 5 MiB size limit.")
 )
 
-type DefectService struct{ repository repository.DefectRepository }
+type DefectService struct {
+	repository repository.DefectRepository
+	uploadsDir string
+}
 
-func New(repo repository.DefectRepository) *DefectService { return &DefectService{repository: repo} }
+func New(repo repository.DefectRepository) *DefectService {
+	return NewWithUploads(repo, "uploads")
+}
+
+func NewWithUploads(repo repository.DefectRepository, uploadsDir string) *DefectService {
+	if strings.TrimSpace(uploadsDir) == "" {
+		uploadsDir = "uploads"
+	}
+	return &DefectService{repository: repo, uploadsDir: uploadsDir}
+}
 
 func (s *DefectService) List(ctx context.Context) ([]model.Defect, error) {
 	return s.repository.List(ctx)
@@ -31,6 +54,9 @@ func (s *DefectService) ListFiltered(ctx context.Context, filter model.DefectFil
 		return nil, ErrInvalidFilter
 	}
 	if filter.Priority != "" && !validPriority(filter.Priority) {
+		return nil, ErrInvalidFilter
+	}
+	if filter.Category != "" && !validCategory(filter.Category) {
 		return nil, ErrInvalidFilter
 	}
 	if !utf8.ValidString(filter.Query) {
@@ -63,9 +89,28 @@ func (s *DefectService) Create(ctx context.Context, d model.Defect) (int64, erro
 		return 0, ErrValidation
 	}
 	d.Description = desc
+
+	d.Category = strings.TrimSpace(d.Category)
+	if d.Category == "" {
+		d.Category = "General"
+	} else if !validCategory(d.Category) {
+		return 0, ErrValidation
+	}
+
 	if !validPriority(d.Priority) {
 		return 0, ErrValidation
 	}
+
+	d.Assignee = strings.TrimSpace(d.Assignee)
+	if !validAssignee(d.Assignee) {
+		return 0, ErrValidation
+	}
+
+	d.DueDate = strings.TrimSpace(d.DueDate)
+	if !validDueDate(d.DueDate) {
+		return 0, ErrValidation
+	}
+
 	return s.repository.Create(ctx, d)
 }
 
@@ -73,7 +118,8 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 	if id <= 0 {
 		return model.Defect{}, ErrNotFound
 	}
-	if u.Title == nil && u.Location == nil && u.Description == nil && u.Priority == nil && u.Status == nil {
+	if u.Title == nil && u.Location == nil && u.Description == nil && u.Category == nil &&
+		u.Priority == nil && u.Status == nil && u.Assignee == nil && u.DueDate == nil {
 		return model.Defect{}, ErrEmptyUpdate
 	}
 	var cleaned model.DefectUpdate
@@ -98,6 +144,13 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 		}
 		cleaned.Description = &v
 	}
+	if u.Category != nil {
+		v := strings.TrimSpace(*u.Category)
+		if !validCategory(v) {
+			return model.Defect{}, ErrValidation
+		}
+		cleaned.Category = &v
+	}
 	if u.Priority != nil {
 		v := *u.Priority
 		if !validPriority(v) {
@@ -112,14 +165,252 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 		}
 		cleaned.Status = &v
 	}
-	return s.repository.Update(ctx, id, cleaned)
+	if u.Assignee != nil {
+		v := strings.TrimSpace(*u.Assignee)
+		if !validAssignee(v) {
+			return model.Defect{}, ErrValidation
+		}
+		cleaned.Assignee = &v
+	}
+	if u.DueDate != nil {
+		v := strings.TrimSpace(*u.DueDate)
+		if !validDueDate(v) {
+			return model.Defect{}, ErrValidation
+		}
+		cleaned.DueDate = &v
+	}
+
+	var prevStatus string
+	if cleaned.Status != nil {
+		existing, err := s.repository.GetByID(ctx, id)
+		if err != nil {
+			return model.Defect{}, err
+		}
+		prevStatus = existing.Status
+	}
+
+	updated, err := s.repository.Update(ctx, id, cleaned)
+	if err != nil {
+		return model.Defect{}, err
+	}
+
+	if cleaned.Status != nil && prevStatus != *cleaned.Status {
+		_, err := s.repository.CreateNote(ctx, model.Note{
+			DefectID: id,
+			Kind:     "status_change",
+			Author:   "Inspector",
+			Body:     fmt.Sprintf("Status changed from %s to %s", prevStatus, *cleaned.Status),
+		})
+		if err != nil {
+			return model.Defect{}, err
+		}
+	}
+
+	return updated, nil
 }
 
 func (s *DefectService) Delete(ctx context.Context, id int) error {
 	if id <= 0 {
 		return ErrNotFound
 	}
-	return s.repository.Delete(ctx, id)
+	photos, err := s.repository.ListPhotos(ctx, id)
+	if err != nil {
+		return err
+	}
+	if err := s.repository.Delete(ctx, id); err != nil {
+		return err
+	}
+	for _, p := range photos {
+		if fullPath, err := s.safePhotoPath(p.StorageName); err == nil {
+			_ = os.Remove(fullPath)
+		}
+	}
+	return nil
+}
+
+func (s *DefectService) Summary(ctx context.Context) (model.Summary, error) {
+	return s.repository.Summary(ctx)
+}
+
+func (s *DefectService) ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error) {
+	if defectID <= 0 {
+		return nil, ErrNotFound
+	}
+	if _, err := s.repository.GetByID(ctx, defectID); err != nil {
+		return nil, err
+	}
+	return s.repository.ListPhotos(ctx, defectID)
+}
+
+func (s *DefectService) GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, string, error) {
+	if defectID <= 0 || photoID <= 0 {
+		return model.Photo{}, "", ErrNotFound
+	}
+	photo, err := s.repository.GetPhoto(ctx, defectID, photoID)
+	if err != nil {
+		return model.Photo{}, "", err
+	}
+	fullPath, err := s.safePhotoPath(photo.StorageName)
+	if err != nil {
+		return model.Photo{}, "", err
+	}
+	return photo, fullPath, nil
+}
+
+func (s *DefectService) AddPhoto(ctx context.Context, defectID int, filename string, data []byte) (model.Photo, error) {
+	if defectID <= 0 {
+		return model.Photo{}, ErrNotFound
+	}
+	if len(data) > MaxPhotoBytes {
+		return model.Photo{}, ErrFileTooLarge
+	}
+	if len(data) == 0 {
+		return model.Photo{}, ErrValidation
+	}
+	contentType, ext, ok := detectImageType(data)
+	if !ok {
+		return model.Photo{}, ErrValidation
+	}
+	if _, err := s.repository.GetByID(ctx, defectID); err != nil {
+		return model.Photo{}, err
+	}
+
+	var randomBytes [16]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		return model.Photo{}, fmt.Errorf("generate photo name: %w", err)
+	}
+	storageName := hex.EncodeToString(randomBytes[:]) + ext
+	displayName := sanitizeFilename(filename, ext)
+
+	if err := os.MkdirAll(s.uploadsDir, 0700); err != nil {
+		return model.Photo{}, fmt.Errorf("create uploads directory: %w", err)
+	}
+	fullPath, err := s.safePhotoPath(storageName)
+	if err != nil {
+		return model.Photo{}, err
+	}
+	if err := os.WriteFile(fullPath, data, 0600); err != nil {
+		return model.Photo{}, fmt.Errorf("write photo file: %w", err)
+	}
+
+	created, err := s.repository.CreatePhoto(ctx, model.Photo{
+		DefectID:    defectID,
+		Filename:    displayName,
+		ContentType: contentType,
+		SizeBytes:   int64(len(data)),
+		StorageName: storageName,
+	})
+	if err != nil {
+		_ = os.Remove(fullPath)
+		return model.Photo{}, err
+	}
+	return created, nil
+}
+
+func (s *DefectService) DeletePhoto(ctx context.Context, defectID, photoID int) error {
+	if defectID <= 0 || photoID <= 0 {
+		return ErrNotFound
+	}
+	photo, err := s.repository.DeletePhoto(ctx, defectID, photoID)
+	if err != nil {
+		return err
+	}
+	if fullPath, err := s.safePhotoPath(photo.StorageName); err == nil {
+		_ = os.Remove(fullPath)
+	}
+	return nil
+}
+
+func (s *DefectService) ListNotes(ctx context.Context, defectID int) ([]model.Note, error) {
+	if defectID <= 0 {
+		return nil, ErrNotFound
+	}
+	if _, err := s.repository.GetByID(ctx, defectID); err != nil {
+		return nil, err
+	}
+	return s.repository.ListNotes(ctx, defectID)
+}
+
+func (s *DefectService) AddNote(ctx context.Context, defectID int, author, body string) (model.Note, error) {
+	if defectID <= 0 {
+		return model.Note{}, ErrNotFound
+	}
+	author = strings.TrimSpace(author)
+	if !validAuthor(author) {
+		return model.Note{}, ErrValidation
+	}
+	if author == "" {
+		author = "Inspector"
+	}
+	cleanBody, ok := normalizeNoteBody(body)
+	if !ok {
+		return model.Note{}, ErrValidation
+	}
+	if _, err := s.repository.GetByID(ctx, defectID); err != nil {
+		return model.Note{}, err
+	}
+	return s.repository.CreateNote(ctx, model.Note{
+		DefectID: defectID,
+		Kind:     "comment",
+		Author:   author,
+		Body:     cleanBody,
+	})
+}
+
+func (s *DefectService) safePhotoPath(storageName string) (string, error) {
+	if storageName == "" || storageName == "." || storageName == ".." ||
+		strings.ContainsAny(storageName, `/\`) || filepath.Base(storageName) != storageName {
+		return "", errors.New("invalid photo storage name")
+	}
+	absDir, err := filepath.Abs(s.uploadsDir)
+	if err != nil {
+		return "", err
+	}
+	fullPath := filepath.Join(absDir, storageName)
+	if !strings.HasPrefix(fullPath, absDir+string(filepath.Separator)) {
+		return "", errors.New("invalid photo path")
+	}
+	return fullPath, nil
+}
+
+func detectImageType(data []byte) (string, string, bool) {
+	switch http.DetectContentType(data) {
+	case "image/jpeg":
+		return "image/jpeg", ".jpg", true
+	case "image/png":
+		return "image/png", ".png", true
+	case "image/webp":
+		return "image/webp", ".webp", true
+	}
+	if len(data) >= 12 && string(data[0:4]) == "RIFF" && string(data[8:12]) == "WEBP" {
+		return "image/webp", ".webp", true
+	}
+	return "", "", false
+}
+
+func sanitizeFilename(raw, ext string) string {
+	normalized := strings.ReplaceAll(raw, `\`, "/")
+	base := path.Base(normalized)
+	if base == "." || base == "/" || base == ".." || !utf8.ValidString(base) {
+		return "photo" + ext
+	}
+	var b strings.Builder
+	count := 0
+	for _, r := range strings.TrimSpace(base) {
+		if unicode.IsControl(r) || r == '/' || r == '\\' {
+			continue
+		}
+		if count >= 160 {
+			break
+		}
+		b.WriteRune(r)
+		count++
+	}
+	clean := strings.TrimSpace(b.String())
+	if clean == "" || clean == "." || clean == ".." {
+		return "photo" + ext
+	}
+	return clean
 }
 
 func validText(value string) bool {
@@ -146,6 +437,57 @@ func normalizeDescription(value string) (string, bool) {
 	return value, true
 }
 
+func normalizeNoteBody(value string) (string, bool) {
+	clean, ok := normalizeDescription(value)
+	if !ok || utf8.RuneCountInString(clean) < 1 {
+		return "", false
+	}
+	return clean, true
+}
+
+func validAssignee(value string) bool {
+	if value == "" {
+		return true
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 100 {
+		return false
+	}
+	return strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func validAuthor(value string) bool {
+	if value == "" {
+		return true
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 80 {
+		return false
+	}
+	return strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func validDueDate(value string) bool {
+	if value == "" {
+		return true
+	}
+	if len(value) != 10 {
+		return false
+	}
+	t, err := time.Parse("2006-01-02", value)
+	if err != nil {
+		return false
+	}
+	return t.Format("2006-01-02") == value
+}
+
+func validCategory(value string) bool {
+	switch value {
+	case "General", "Structural", "Electrical", "Plumbing", "HVAC", "Finishing", "Safety":
+		return true
+	default:
+		return false
+	}
+}
+
 func validPriority(value string) bool {
 	switch value {
 	case "Low", "Medium", "High":
@@ -162,8 +504,4 @@ func validStatus(value string) bool {
 	default:
 		return false
 	}
-}
-
-func (s *DefectService) Summary(ctx context.Context) (model.Summary, error) {
-	return s.repository.Summary(ctx)
 }

@@ -40,7 +40,7 @@ func run() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer repo.Close()
-	defects := service.New(repo)
+	defects := service.NewWithUploads(repo, env("UPLOADS_DIR", "uploads"))
 	pages, err := handler.New(defects, "templates")
 	if err != nil {
 		return fmt.Errorf("load templates: %w", err)

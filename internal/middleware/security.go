@@ -24,6 +24,14 @@ func isAPIPath(path string) bool {
 	return path == "/api" || strings.HasPrefix(path, "/api/")
 }
 
+func isPhotoUploadRoute(method, path string) bool {
+	if method != http.MethodPost || !strings.HasPrefix(path, "/") {
+		return false
+	}
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	return len(parts) == 4 && parts[0] == "api" && parts[1] == "defects" && parts[2] != "" && parts[3] == "photos"
+}
+
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
 	if isAPIPath(r.URL.Path) {
 		w.Header().Set("Content-Type", "application/json; charset=utf-8")
@@ -126,14 +134,23 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 					writeError(w, r, http.StatusForbidden, "forbidden", "Invalid or missing CSRF token")
 					return
 				}
-				if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
+				if isPhotoUploadRoute(r.Method, r.URL.Path) {
 					contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-					if err != nil || contentType != "application/json" {
-						writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+					if err != nil || contentType != "multipart/form-data" {
+						writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data")
 						return
 					}
+					r.Body = http.MaxBytesReader(w, r.Body, 5*1024*1024+64*1024)
+				} else {
+					if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
+						contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+						if err != nil || contentType != "application/json" {
+							writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+							return
+						}
+					}
+					r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 				}
-				r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
 			} else {
 				contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 				if err != nil || contentType != "application/x-www-form-urlencoded" {

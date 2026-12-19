@@ -15,7 +15,7 @@ import (
 	"siteinspect/internal/model"
 )
 
-// ErrNotFound is returned when a requested defect does not exist.
+// ErrNotFound is returned when a requested defect or child resource does not exist.
 var ErrNotFound = errors.New("defect not found")
 
 type DefectRepository interface {
@@ -26,6 +26,14 @@ type DefectRepository interface {
 	Create(ctx context.Context, d model.Defect) (int64, error)
 	Update(ctx context.Context, id int, u model.DefectUpdate) (model.Defect, error)
 	Delete(ctx context.Context, id int) error
+
+	ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error)
+	GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)
+	CreatePhoto(ctx context.Context, p model.Photo) (model.Photo, error)
+	DeletePhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)
+
+	ListNotes(ctx context.Context, defectID int) ([]model.Note, error)
+	CreateNote(ctx context.Context, n model.Note) (model.Note, error)
 }
 
 type SQLite struct{ db *sql.DB }
@@ -109,6 +117,72 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if version < 2 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		cols, err := tableColumns(tx, "defects")
+		if err != nil {
+			return err
+		}
+		if !cols["category"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN category TEXT NOT NULL DEFAULT 'General'"); err != nil {
+				return err
+			}
+		}
+		if !cols["assignee"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN assignee TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if !cols["due_date"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN due_date TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_category ON defects(category)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_due_date ON defects(due_date)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS defect_photos (
+			id INTEGER PRIMARY KEY,
+			defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+			storage_name TEXT NOT NULL UNIQUE,
+			original_name TEXT NOT NULL,
+			content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+			size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defect_photos_defect_id ON defect_photos(defect_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS defect_notes (
+			id INTEGER PRIMARY KEY,
+			defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL DEFAULT 'comment' CHECK (kind IN ('comment', 'status_change')),
+			author TEXT NOT NULL DEFAULT 'Inspector',
+			body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defect_notes_defect_id ON defect_notes(defect_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 2"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -138,6 +212,13 @@ func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
 
 func (s *SQLite) Close() error { return s.db.Close() }
 
+const defectSelectColumns = `SELECT d.id, d.title, d.location, d.description, d.category, d.priority, d.status,
+	d.assignee, d.due_date,
+	(SELECT COUNT(*) FROM defect_photos p WHERE p.defect_id = d.id) AS photo_count,
+	(d.due_date != '' AND d.due_date < date('now') AND d.status != 'Resolved') AS overdue,
+	d.created_at, d.updated_at
+	FROM defects d`
+
 // List returns the latest 200 observations to bound response size.
 func (s *SQLite) List(ctx context.Context) ([]model.Defect, error) {
 	return s.ListFiltered(ctx, model.DefectFilter{})
@@ -152,23 +233,30 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 		args       []any
 	)
 	if filter.Status != "" {
-		conditions = append(conditions, "status = ?")
+		conditions = append(conditions, "d.status = ?")
 		args = append(args, filter.Status)
 	}
 	if filter.Priority != "" {
-		conditions = append(conditions, "priority = ?")
+		conditions = append(conditions, "d.priority = ?")
 		args = append(args, filter.Priority)
+	}
+	if filter.Category != "" {
+		conditions = append(conditions, "d.category = ?")
+		args = append(args, filter.Category)
+	}
+	if filter.Overdue {
+		conditions = append(conditions, "(d.due_date != '' AND d.due_date < date('now') AND d.status != 'Resolved')")
 	}
 	if filter.Query != "" {
 		pattern := "%" + likeEscaper.Replace(filter.Query) + "%"
-		conditions = append(conditions, `(title LIKE ? ESCAPE '\' OR location LIKE ? ESCAPE '\' OR description LIKE ? ESCAPE '\')`)
-		args = append(args, pattern, pattern, pattern)
+		conditions = append(conditions, `(d.title LIKE ? ESCAPE '\' OR d.location LIKE ? ESCAPE '\' OR d.description LIKE ? ESCAPE '\' OR d.assignee LIKE ? ESCAPE '\')`)
+		args = append(args, pattern, pattern, pattern, pattern)
 	}
-	query := "SELECT id, title, location, description, priority, status, created_at, updated_at FROM defects"
+	query := defectSelectColumns
 	if len(conditions) > 0 {
 		query += " WHERE " + strings.Join(conditions, " AND ")
 	}
-	query += " ORDER BY id DESC LIMIT 200"
+	query += " ORDER BY d.id DESC LIMIT 200"
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -177,51 +265,74 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 	defer rows.Close()
 	defects := make([]model.Defect, 0)
 	for rows.Next() {
-		var defect model.Defect
+		var (
+			defect  model.Defect
+			overdue int
+		)
 		if err := rows.Scan(
 			&defect.ID,
 			&defect.Title,
 			&defect.Location,
 			&defect.Description,
+			&defect.Category,
 			&defect.Priority,
 			&defect.Status,
+			&defect.Assignee,
+			&defect.DueDate,
+			&defect.PhotoCount,
+			&overdue,
 			&defect.CreatedAt,
 			&defect.UpdatedAt,
 		); err != nil {
 			return nil, err
 		}
+		defect.Overdue = overdue != 0
 		defects = append(defects, defect)
 	}
 	return defects, rows.Err()
 }
 
 func (s *SQLite) GetByID(ctx context.Context, id int) (model.Defect, error) {
-	var defect model.Defect
+	var (
+		defect  model.Defect
+		overdue int
+	)
 	err := s.db.QueryRowContext(
 		ctx,
-		"SELECT id, title, location, description, priority, status, created_at, updated_at FROM defects WHERE id = ?",
+		defectSelectColumns+" WHERE d.id = ?",
 		id,
 	).Scan(
 		&defect.ID,
 		&defect.Title,
 		&defect.Location,
 		&defect.Description,
+		&defect.Category,
 		&defect.Priority,
 		&defect.Status,
+		&defect.Assignee,
+		&defect.DueDate,
+		&defect.PhotoCount,
+		&overdue,
 		&defect.CreatedAt,
 		&defect.UpdatedAt,
 	)
 	if errors.Is(err, sql.ErrNoRows) {
 		return model.Defect{}, ErrNotFound
 	}
+	defect.Overdue = overdue != 0
 	return defect, err
 }
 
 func (s *SQLite) Create(ctx context.Context, d model.Defect) (int64, error) {
+	category := d.Category
+	if category == "" {
+		category = "General"
+	}
 	result, err := s.db.ExecContext(
 		ctx,
-		"INSERT INTO defects (title, location, description, priority, status, created_at, updated_at) VALUES (?, ?, ?, ?, 'Open', CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)",
-		d.Title, d.Location, d.Description, d.Priority,
+		`INSERT INTO defects (title, location, description, category, priority, status, assignee, due_date, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, 'Open', ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		d.Title, d.Location, d.Description, category, d.Priority, d.Assignee, d.DueDate,
 	)
 	if err != nil {
 		return 0, err
@@ -246,6 +357,10 @@ func (s *SQLite) Update(ctx context.Context, id int, u model.DefectUpdate) (mode
 		sets = append(sets, "description = ?")
 		args = append(args, *u.Description)
 	}
+	if u.Category != nil {
+		sets = append(sets, "category = ?")
+		args = append(args, *u.Category)
+	}
 	if u.Priority != nil {
 		sets = append(sets, "priority = ?")
 		args = append(args, *u.Priority)
@@ -253,6 +368,14 @@ func (s *SQLite) Update(ctx context.Context, id int, u model.DefectUpdate) (mode
 	if u.Status != nil {
 		sets = append(sets, "status = ?")
 		args = append(args, *u.Status)
+	}
+	if u.Assignee != nil {
+		sets = append(sets, "assignee = ?")
+		args = append(args, *u.Assignee)
+	}
+	if u.DueDate != nil {
+		sets = append(sets, "due_date = ?")
+		args = append(args, *u.DueDate)
 	}
 	sets = append(sets, "updated_at = CURRENT_TIMESTAMP")
 	args = append(args, id)
@@ -291,7 +414,185 @@ func (s *SQLite) Summary(ctx context.Context) (model.Summary, error) {
 	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
   COALESCE(SUM(status = 'Open'), 0),
   COALESCE(SUM(status = 'In progress'), 0),
-  COALESCE(SUM(status = 'Resolved'), 0)
-  FROM defects`).Scan(&summary.Total, &summary.Open, &summary.InProgress, &summary.Resolved)
+  COALESCE(SUM(status = 'Resolved'), 0),
+  COALESCE(SUM(priority = 'High' AND status != 'Resolved'), 0),
+  COALESCE(SUM(due_date != '' AND due_date < date('now') AND status != 'Resolved'), 0)
+  FROM defects`).Scan(
+		&summary.Total,
+		&summary.Open,
+		&summary.InProgress,
+		&summary.Resolved,
+		&summary.HighOpen,
+		&summary.Overdue,
+	)
 	return summary, err
+}
+
+func photoURL(defectID, photoID int) string {
+	return fmt.Sprintf("/api/defects/%d/photos/%d", defectID, photoID)
+}
+
+func (s *SQLite) ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, defect_id, storage_name, original_name, content_type, size_bytes, created_at
+		 FROM defect_photos WHERE defect_id = ? ORDER BY id ASC`,
+		defectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	photos := make([]model.Photo, 0)
+	for rows.Next() {
+		var p model.Photo
+		if err := rows.Scan(
+			&p.ID,
+			&p.DefectID,
+			&p.StorageName,
+			&p.Filename,
+			&p.ContentType,
+			&p.SizeBytes,
+			&p.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		p.URL = photoURL(p.DefectID, p.ID)
+		photos = append(photos, p)
+	}
+	return photos, rows.Err()
+}
+
+func (s *SQLite) GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, error) {
+	var p model.Photo
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, defect_id, storage_name, original_name, content_type, size_bytes, created_at
+		 FROM defect_photos WHERE id = ? AND defect_id = ?`,
+		photoID, defectID,
+	).Scan(
+		&p.ID,
+		&p.DefectID,
+		&p.StorageName,
+		&p.Filename,
+		&p.ContentType,
+		&p.SizeBytes,
+		&p.CreatedAt,
+	)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Photo{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Photo{}, err
+	}
+	p.URL = photoURL(p.DefectID, p.ID)
+	return p, nil
+}
+
+func (s *SQLite) CreatePhoto(ctx context.Context, p model.Photo) (model.Photo, error) {
+	result, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO defect_photos (defect_id, storage_name, original_name, content_type, size_bytes, created_at)
+		 VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		p.DefectID, p.StorageName, p.Filename, p.ContentType, p.SizeBytes,
+	)
+	if err != nil {
+		return model.Photo{}, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return model.Photo{}, err
+	}
+	return s.GetPhoto(ctx, p.DefectID, int(id))
+}
+
+func (s *SQLite) DeletePhoto(ctx context.Context, defectID, photoID int) (model.Photo, error) {
+	photo, err := s.GetPhoto(ctx, defectID, photoID)
+	if err != nil {
+		return model.Photo{}, err
+	}
+	result, err := s.db.ExecContext(
+		ctx,
+		"DELETE FROM defect_photos WHERE id = ? AND defect_id = ?",
+		photoID, defectID,
+	)
+	if err != nil {
+		return model.Photo{}, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return model.Photo{}, err
+	}
+	if affected == 0 {
+		return model.Photo{}, ErrNotFound
+	}
+	return photo, nil
+}
+
+func (s *SQLite) ListNotes(ctx context.Context, defectID int) ([]model.Note, error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, defect_id, kind, author, body, created_at
+		 FROM defect_notes WHERE defect_id = ? ORDER BY id ASC`,
+		defectID,
+	)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	notes := make([]model.Note, 0)
+	for rows.Next() {
+		var n model.Note
+		if err := rows.Scan(
+			&n.ID,
+			&n.DefectID,
+			&n.Kind,
+			&n.Author,
+			&n.Body,
+			&n.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		notes = append(notes, n)
+	}
+	return notes, rows.Err()
+}
+
+func (s *SQLite) CreateNote(ctx context.Context, n model.Note) (model.Note, error) {
+	kind := n.Kind
+	if kind == "" {
+		kind = "comment"
+	}
+	author := n.Author
+	if author == "" {
+		author = "Inspector"
+	}
+	result, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO defect_notes (defect_id, kind, author, body, created_at)
+		 VALUES (?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		n.DefectID, kind, author, n.Body,
+	)
+	if err != nil {
+		return model.Note{}, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return model.Note{}, err
+	}
+	var created model.Note
+	err = s.db.QueryRowContext(
+		ctx,
+		`SELECT id, defect_id, kind, author, body, created_at
+		 FROM defect_notes WHERE id = ?`,
+		id,
+	).Scan(
+		&created.ID,
+		&created.DefectID,
+		&created.Kind,
+		&created.Author,
+		&created.Body,
+		&created.CreatedAt,
+	)
+	return created, err
 }
