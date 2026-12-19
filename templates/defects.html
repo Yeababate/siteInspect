@@ -41,6 +41,14 @@
           <span>Resolved</span>
           <strong data-summary-resolved>—</strong>
         </div>
+        <div class="stat-card" data-summary-high-open-card>
+          <span>High open</span>
+          <strong data-summary-high-open>—</strong>
+        </div>
+        <div class="stat-card" data-summary-overdue-card>
+          <span>Overdue</span>
+          <strong data-summary-overdue>—</strong>
+        </div>
       </section>
 
       <section class="report" aria-labelledby="report-heading">
@@ -66,6 +74,26 @@
                 <option value="High" {{if eq .Values.Priority "High"}}selected{{end}}>High</option>
               </select>
             </div>
+            <div class="field">
+              <label for="category">Category</label>
+              <select id="category" name="category">
+                <option value="General" {{if or (eq .Values.Category "") (eq .Values.Category "General")}}selected{{end}}>General</option>
+                <option value="Structural" {{if eq .Values.Category "Structural"}}selected{{end}}>Structural</option>
+                <option value="Electrical" {{if eq .Values.Category "Electrical"}}selected{{end}}>Electrical</option>
+                <option value="Plumbing" {{if eq .Values.Category "Plumbing"}}selected{{end}}>Plumbing</option>
+                <option value="HVAC" {{if eq .Values.Category "HVAC"}}selected{{end}}>HVAC</option>
+                <option value="Finishing" {{if eq .Values.Category "Finishing"}}selected{{end}}>Finishing</option>
+                <option value="Safety" {{if eq .Values.Category "Safety"}}selected{{end}}>Safety</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="assignee">Assignee <span class="label-optional">(optional)</span></label>
+              <input id="assignee" name="assignee" value="{{.Values.Assignee}}" maxlength="100" placeholder="e.g. J. Rivera (Electrical)">
+            </div>
+            <div class="field">
+              <label for="due_date">Due date <span class="label-optional">(optional)</span></label>
+              <input id="due_date" name="due_date" type="date" value="{{.Values.DueDate}}">
+            </div>
             <div class="field field-full">
               <label for="description">Description <span class="label-optional">(optional)</span></label>
               <textarea id="description" name="description" rows="3" maxlength="1000" placeholder="Add measurements, photo references, or remediation notes">{{.Values.Description}}</textarea>
@@ -83,7 +111,7 @@
         <form id="filter-form" class="filter-grid">
           <div class="field filter-search">
             <label for="filter-q">Search</label>
-            <input id="filter-q" name="q" type="search" maxlength="160" placeholder="Search title, location, or description">
+            <input id="filter-q" name="q" type="search" maxlength="160" placeholder="Search title, location, assignee, or description">
           </div>
           <div class="field">
             <label for="filter-status">Status</label>
@@ -103,8 +131,28 @@
               <option value="High">High</option>
             </select>
           </div>
+          <div class="field">
+            <label for="filter-category">Category</label>
+            <select id="filter-category" name="category">
+              <option value="">All trades</option>
+              <option value="General">General</option>
+              <option value="Structural">Structural</option>
+              <option value="Electrical">Electrical</option>
+              <option value="Plumbing">Plumbing</option>
+              <option value="HVAC">HVAC</option>
+              <option value="Finishing">Finishing</option>
+              <option value="Safety">Safety</option>
+            </select>
+          </div>
+          <div class="filter-toggle">
+            <label class="checkbox-label" for="filter-overdue">
+              <input id="filter-overdue" name="overdue" type="checkbox" value="true">
+              <span>Overdue only</span>
+            </label>
+          </div>
           <div class="filter-actions">
             <button id="filter-clear" class="button-secondary" type="button">Clear</button>
+            <a id="export-csv" class="button-secondary" href="/api/defects/export.csv" download="siteinspect-defects.csv">Export CSV</a>
           </div>
         </form>
       </section>
@@ -118,7 +166,10 @@
             <tr>
               <th scope="col">Reference</th>
               <th scope="col">Observation</th>
+              <th scope="col">Trade</th>
               <th scope="col">Location</th>
+              <th scope="col">Assignee</th>
+              <th scope="col">Due date</th>
               <th scope="col">Priority</th>
               <th scope="col">Status</th>
               <th scope="col" class="col-actions">Actions</th>
@@ -126,20 +177,31 @@
           </thead>
           <tbody id="defects-tbody">
             {{range .Defects}}
-            <tr data-defect-id="{{.ID}}">
+            <tr id="defect-{{.ID}}" data-defect-id="{{.ID}}">
               <td class="reference">#{{printf "%03d" .ID}}</td>
               <td class="cell-observation">
                 <b class="obs-title">{{.Title}}</b>
                 {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
+                {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
               </td>
+              <td><span class="category-tag" data-category="{{.Category}}">{{if .Category}}{{.Category}}{{else}}General{{end}}</span></td>
               <td class="cell-location">{{.Location}}</td>
+              <td class="cell-assignee">{{if .Assignee}}{{.Assignee}}{{else}}<span class="muted-hint">—</span>{{end}}</td>
+              <td class="cell-due">
+                {{if .DueDate}}
+                <span class="due-date">{{.DueDate}}</span>
+                {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
+                {{else}}
+                <span class="muted-hint">—</span>
+                {{end}}
+              </td>
               <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
               <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
               <td class="cell-actions"><span class="muted-hint">—</span></td>
             </tr>
             {{else}}
             <tr>
-              <td colspan="6" class="empty-cell">No defects yet. Report your first observation above.</td>
+              <td colspan="9" class="empty-cell">No defects yet. Report your first observation above.</td>
             </tr>
             {{end}}
           </tbody>
@@ -147,30 +209,44 @@
       </div>
     </main>
 
-    <dialog id="edit-dialog" class="modal" aria-labelledby="edit-dialog-title">
+    <dialog id="edit-dialog" class="modal modal-wide" aria-labelledby="edit-dialog-title">
       <div class="modal-card">
         <div class="modal-header">
           <div>
-            <span id="edit-ref" class="reference"></span>
-            <h2 id="edit-dialog-title">Edit defect</h2>
+            <div class="modal-ref-row">
+              <span id="edit-ref" class="reference"></span>
+              <span id="edit-overdue-badge" class="overdue-pill is-hidden">Overdue</span>
+            </div>
+            <h2 id="edit-dialog-title">Defect details</h2>
           </div>
-          <button id="edit-close" class="icon-button" type="button" aria-label="Close edit dialog">×</button>
+          <button id="edit-close" class="icon-button" type="button" aria-label="Close defect details dialog">×</button>
         </div>
+
         <p id="edit-error" class="form-error is-hidden" role="alert"></p>
         <form id="edit-form" class="modal-form">
-          <div class="field">
-            <label for="edit-title">Observation</label>
-            <input id="edit-title" name="title" maxlength="160" required>
-          </div>
-          <div class="field">
-            <label for="edit-location">Location</label>
-            <input id="edit-location" name="location" maxlength="160" required>
-          </div>
-          <div class="field">
-            <label for="edit-description">Description <span class="label-optional">(optional)</span></label>
-            <textarea id="edit-description" name="description" rows="4" maxlength="1000"></textarea>
-          </div>
           <div class="modal-row">
+            <div class="field">
+              <label for="edit-title">Observation</label>
+              <input id="edit-title" name="title" maxlength="160" required>
+            </div>
+            <div class="field">
+              <label for="edit-location">Location</label>
+              <input id="edit-location" name="location" maxlength="160" required>
+            </div>
+          </div>
+          <div class="modal-row modal-row-three">
+            <div class="field">
+              <label for="edit-category">Category</label>
+              <select id="edit-category" name="category" required>
+                <option value="General">General</option>
+                <option value="Structural">Structural</option>
+                <option value="Electrical">Electrical</option>
+                <option value="Plumbing">Plumbing</option>
+                <option value="HVAC">HVAC</option>
+                <option value="Finishing">Finishing</option>
+                <option value="Safety">Safety</option>
+              </select>
+            </div>
             <div class="field">
               <label for="edit-priority">Priority</label>
               <select id="edit-priority" name="priority" required>
@@ -188,11 +264,62 @@
               </select>
             </div>
           </div>
+          <div class="modal-row">
+            <div class="field">
+              <label for="edit-assignee">Assignee <span class="label-optional">(optional)</span></label>
+              <input id="edit-assignee" name="assignee" maxlength="100" placeholder="e.g. J. Rivera (Electrical)">
+            </div>
+            <div class="field">
+              <label for="edit-due-date">Due date <span class="label-optional">(optional)</span></label>
+              <input id="edit-due-date" name="due_date" type="date">
+            </div>
+          </div>
+          <div class="field">
+            <label for="edit-description">Description <span class="label-optional">(optional)</span></label>
+            <textarea id="edit-description" name="description" rows="3" maxlength="1000"></textarea>
+          </div>
           <div class="modal-footer">
-            <button id="edit-cancel" class="button-secondary" type="button">Cancel</button>
+            <button id="edit-cancel" class="button-secondary" type="button">Close</button>
             <button id="edit-save" class="button" type="submit">Save changes</button>
           </div>
         </form>
+
+        <section class="modal-section" aria-labelledby="photos-heading">
+          <div class="modal-section-header">
+            <h3 id="photos-heading">Site photos <span id="photos-count" class="section-count">0</span></h3>
+            <span class="note">JPEG, PNG, or WebP · max 5 MB</span>
+          </div>
+          <p id="photos-error" class="form-error is-hidden" role="alert"></p>
+          <form id="photo-upload-form" class="photo-upload-bar">
+            <label class="sr-only" for="photo-input">Choose site photo</label>
+            <input id="photo-input" name="photo" type="file" accept="image/jpeg,image/png,image/webp">
+            <button id="photo-upload-btn" class="button-secondary" type="submit">Upload photo</button>
+          </form>
+          <div id="photos-gallery" class="photos-gallery"></div>
+        </section>
+
+        <section class="modal-section" aria-labelledby="notes-heading">
+          <div class="modal-section-header">
+            <h3 id="notes-heading">Activity log &amp; field notes</h3>
+          </div>
+          <p id="notes-error" class="form-error is-hidden" role="alert"></p>
+          <ol id="notes-timeline" class="notes-timeline"></ol>
+          <form id="note-form" class="note-form">
+            <div class="modal-row">
+              <div class="field">
+                <label for="note-author">Author <span class="label-optional">(optional)</span></label>
+                <input id="note-author" name="author" maxlength="80" placeholder="Inspector">
+              </div>
+              <div class="field note-body-field">
+                <label for="note-body">Add field note</label>
+                <textarea id="note-body" name="body" rows="2" maxlength="1000" placeholder="Record inspection follow-up, measurements, or contractor response" required></textarea>
+              </div>
+            </div>
+            <div class="note-form-actions">
+              <button id="note-submit" class="button-secondary" type="submit">Add note</button>
+            </div>
+          </form>
+        </section>
       </div>
     </dialog>
 
