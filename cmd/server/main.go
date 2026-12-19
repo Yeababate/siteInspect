@@ -54,6 +54,9 @@ func run() error {
 	mux.HandleFunc("GET /static/css/style.css", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "static/css/style.css")
 	})
+	mux.HandleFunc("GET /static/js/theme.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/theme.js")
+	})
 	mux.HandleFunc("GET /static/js/app.js", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "static/js/app.js")
 	})

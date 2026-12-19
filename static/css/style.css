@@ -167,6 +167,85 @@ html[data-theme="dark"] {
   --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
 }
 
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) {
+    color-scheme: dark;
+
+    /* Surfaces & Ink (Rich Steel-Navy) */
+    --bg: #0c1322;
+    --surface: #131d31;
+    --surface-subtle: #17233a;
+    --surface-hover: #1d2c48;
+    --surface-raised: #1a2741;
+    --surface-inset: #0f182a;
+
+    --ink: #eef3fb;
+    --ink-secondary: #cbd5e4;
+    --muted: #93a4bd;
+    --line: #233350;
+    --line-strong: #33486c;
+
+    /* Blueprint Cobalt Accent (Dark) */
+    --accent: #4f86f7;
+    --accent-hover: #6998ff;
+    --accent-soft: rgba(79, 134, 247, 0.16);
+    --accent-border: rgba(79, 134, 247, 0.38);
+    --accent-ink: #93b8ff;
+    --focus-ring: rgba(79, 134, 247, 0.36);
+
+    /* Semantic Status & Priority Tones (Dark) */
+    --emerald: #34d399;
+    --emerald-soft: rgba(52, 211, 153, 0.14);
+    --emerald-border: rgba(52, 211, 153, 0.34);
+    --emerald-ink: #6ee7b7;
+
+    --amber: #fbbf24;
+    --amber-soft: rgba(251, 191, 36, 0.14);
+    --amber-border: rgba(251, 191, 36, 0.34);
+    --amber-ink: #fcd34d;
+
+    --orange: #fb923c;
+    --orange-soft: rgba(251, 146, 60, 0.15);
+    --orange-border: rgba(251, 146, 60, 0.38);
+    --orange-ink: #fdba74;
+
+    --danger: #f87171;
+    --danger-hover: #ef4444;
+    --danger-soft: rgba(248, 113, 113, 0.15);
+    --danger-border: rgba(248, 113, 113, 0.38);
+    --danger-ink: #fca5a5;
+
+    /* Trade Category Tokens (Dark) */
+    --cat-general-bg: rgba(148, 163, 184, 0.16);
+    --cat-general-fg: #cbd5e1;
+    --cat-structural-bg: rgba(167, 139, 250, 0.18);
+    --cat-structural-fg: #c4b5fd;
+    --cat-electrical-bg: rgba(251, 191, 36, 0.16);
+    --cat-electrical-fg: #fcd34d;
+    --cat-plumbing-bg: rgba(56, 189, 248, 0.16);
+    --cat-plumbing-fg: #7dd3fc;
+    --cat-hvac-bg: rgba(52, 211, 153, 0.16);
+    --cat-hvac-fg: #6ee7b7;
+    --cat-finishing-bg: rgba(192, 132, 252, 0.18);
+    --cat-finishing-fg: #d8b4fe;
+    --cat-safety-bg: rgba(248, 113, 113, 0.18);
+    --cat-safety-fg: #fca5a5;
+
+    /* Architectural Blueprint Grid (Dark) */
+    --grid-line: rgba(105, 152, 255, 0.055);
+    --grid-line-major: rgba(105, 152, 255, 0.1);
+    --topbar-bg: rgba(15, 24, 42, 0.92);
+    --hero-grad: linear-gradient(135deg, rgba(79, 134, 247, 0.1) 0%, rgba(52, 211, 153, 0.05) 100%);
+    --backdrop: rgba(4, 9, 20, 0.72);
+
+    /* Elevation (Dark) */
+    --shadow-xs: 0 1px 2px rgba(0, 0, 0, 0.24);
+    --shadow-sm: 0 2px 8px rgba(0, 0, 0, 0.28);
+    --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.38);
+    --shadow-lg: 0 24px 64px rgba(0, 0, 0, 0.56);
+  }
+}
+
 /* ==========================================================================
    Base & Reset
    ========================================================================== */
@@ -182,16 +261,20 @@ html[data-theme="dark"] {
   display: none !important;
 }
 
+html {
+  background-color: var(--bg);
+  color: var(--ink);
+}
+
 body {
   margin: 0;
   min-height: 100svh;
   display: flex;
   flex-direction: column;
-  background: var(--bg);
+  background-color: var(--bg);
   color: var(--ink);
   font: 15px/1.55 var(--font-sans);
   -webkit-font-smoothing: antialiased;
-  transition: background-color var(--transition-med), color var(--transition-med);
 }
 
 main {
@@ -208,6 +291,7 @@ main {
 a {
   color: inherit;
   text-decoration: none;
+  -webkit-tap-highlight-color: transparent;
 }
 
 a:focus-visible,
@@ -223,9 +307,11 @@ summary:focus-visible {
 
 button {
   border: 0;
+  background: transparent;
   cursor: pointer;
   font-family: inherit;
   color: inherit;
+  -webkit-tap-highlight-color: transparent;
 }
 
 h1,
@@ -481,7 +567,9 @@ h2 {
 }
 
 .button-secondary:hover,
-.export-button:hover {
+.export-button:hover,
+.button-secondary:active,
+.export-button:active {
   background: var(--surface-hover);
   border-color: var(--accent-border);
 }
@@ -957,6 +1045,11 @@ textarea:focus {
   border-color: var(--accent);
 }
 
+select option {
+  background-color: var(--surface);
+  color: var(--ink);
+}
+
 textarea {
   resize: vertical;
   min-height: 76px;
@@ -1258,7 +1351,8 @@ tbody tr:hover {
   transition: background-color var(--transition-fast), border-color var(--transition-fast), color var(--transition-fast);
 }
 
-.action-btn:hover {
+.action-btn:hover,
+.action-btn:active {
   background: var(--surface-hover);
   border-color: var(--accent-border);
 }
@@ -1268,7 +1362,8 @@ tbody tr:hover {
   border-color: var(--danger-border);
 }
 
-.action-delete:hover {
+.action-delete:hover,
+.action-delete:active {
   background: var(--danger-soft);
   border-color: var(--danger);
 }
@@ -1705,7 +1800,8 @@ dialog.modal::backdrop {
   transition: background-color var(--transition-fast), color var(--transition-fast);
 }
 
-.icon-button:hover {
+.icon-button:hover,
+.icon-button:active {
   background: var(--surface-hover);
   color: var(--ink);
 }
