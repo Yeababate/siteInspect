@@ -147,3 +147,129 @@ Codes: `bad_request` (400), `unauthorized` (401), `forbidden` (403), `not_found`
   - `ErrInvalidFilter`
   - `ErrEmptyUpdate`
 - `handler.NewAPI(defects *service.DefectService) *API` with `RegisterRoutes(mux *http.ServeMux)`.
+
+
+---
+
+## 6. V2 Construction Field Features Contract
+
+All V1 endpoints, fields, HTML forms, and security guarantees remain 100% backwards-compatible.
+
+### 6.1 Extended `Defect` Fields (`internal/model/defect.go`)
+Add optional construction-field metadata to `Defect` and `DefectUpdate`:
+- `Category string` (`json:"category"`) — enum: `"General"`, `"Structural"`, `"Electrical"`, `"Plumbing"`, `"HVAC"`, `"Finishing"`, `"Safety"`. Defaults to `"General"` if omitted or empty on create.
+- `Assignee string` (`json:"assignee"`) — optional, trimmed, 0–100 runes, valid UTF-8, no control characters.
+- `DueDate string` (`json:"due_date"`) — optional, `""` or exact `YYYY-MM-DD` valid calendar date (`time.Parse("2006-01-02", v)`).
+- `PhotoCount int` (`json:"photo_count"`) — read-only count of attached photos (populated on list/get).
+- `Overdue bool` (`json:"overdue"`) — computed read-only flag: `true` when `due_date != ""` and `due_date < UTC today (YYYY-MM-DD)` and `status != "Resolved"`.
+
+Extend `Summary`:
+- `HighOpen int` (`json:"high_open"`) — count of defects with `priority = 'High'` and `status != 'Resolved'`.
+- `Overdue int` (`json:"overdue"`) — count of defects with `due_date != ''` and `due_date < date('now')` and `status != 'Resolved'`.
+
+Extend `DefectFilter`:
+- `Category string` (`category` query param — must be empty or valid category enum, else `400 bad_request`).
+- `Overdue bool` (`overdue` query param — `""`, `"true"`, `"false"`, `"1"`, `"0"`; any other value returns `400 bad_request`).
+
+### 6.2 Photo & Activity Note Models (`internal/model/defect.go`)
+- `Photo`:
+  - `ID int` (`json:"id"`)
+  - `DefectID int` (`json:"defect_id"`)
+  - `Filename string` (`json:"filename"`) — original sanitized basename (for display, 1–160 runes)
+  - `ContentType string` (`json:"content_type"`) — `"image/jpeg"`, `"image/png"`, or `"image/webp"`
+  - `SizeBytes int64` (`json:"size_bytes"`)
+  - `CreatedAt string` (`json:"created_at"`)
+  - `URL string` (`json:"url"`) — `/api/defects/{defect_id}/photos/{id}`
+  - (Internal storage key `StorageName string` with `json:"-"` — never exposed in JSON)
+- `Note`:
+  - `ID int` (`json:"id"`)
+  - `DefectID int` (`json:"defect_id"`)
+  - `Kind string` (`json:"kind"`) — `"comment"` or `"status_change"`
+  - `Author string` (`json:"author"`) — optional trimmed 0–80 runes (defaults to `"Inspector"`)
+  - `Body string` (`json:"body"`) — required trimmed 1–1000 runes (same newline rules as `description`)
+  - `CreatedAt string` (`json:"created_at"`)
+
+### 6.3 Database Migration v1 -> v2
+`PRAGMA user_version` v1 -> v2 (idempotent):
+- Add columns to `defects` if missing:
+  - `category TEXT NOT NULL DEFAULT 'General'`
+  - `assignee TEXT NOT NULL DEFAULT ''`
+  - `due_date TEXT NOT NULL DEFAULT ''`
+- Add index `idx_defects_category` on `defects(category)` and `idx_defects_due_date` on `defects(due_date)`.
+- Create table `defect_photos`:
+  ```sql
+  CREATE TABLE IF NOT EXISTS defect_photos (
+      id INTEGER PRIMARY KEY,
+      defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+      storage_name TEXT NOT NULL UNIQUE,
+      original_name TEXT NOT NULL,
+      content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+      size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_defect_photos_defect_id ON defect_photos(defect_id);
+  ```
+- Create table `defect_notes`:
+  ```sql
+  CREATE TABLE IF NOT EXISTS defect_notes (
+      id INTEGER PRIMARY KEY,
+      defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+      kind TEXT NOT NULL DEFAULT 'comment' CHECK (kind IN ('comment', 'status_change')),
+      author TEXT NOT NULL DEFAULT 'Inspector',
+      body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+      created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+  );
+  CREATE INDEX IF NOT EXISTS idx_defect_notes_defect_id ON defect_notes(defect_id);
+  ```
+
+### 6.4 Security Middleware Updates for Photo Uploads
+- Standard `/api/...` JSON routes keep the 8 KiB body limit and `application/json` requirement.
+- Photo upload route (`POST /api/defects/{id}/photos` — matched when method is `POST` and path starts with `/api/defects/` and ends with `/photos`):
+  - Still requires exact Host, Basic Auth (if enabled), Origin, `Sec-Fetch-Site`, write rate limiter, and `X-CSRF-Token` header matching the signed CSRF cookie.
+  - Requires `Content-Type: multipart/form-data`.
+  - Wraps `r.Body` with `http.MaxBytesReader(w, r.Body, 5*1024*1024 + 64*1024)` (5 MiB photo + multipart overhead).
+- `GET /api/defects/{id}/photos/{photoId}` is served with `Content-Type: <validated MIME>`, `Content-Disposition: inline`, `X-Content-Type-Options: nosniff`, `Cache-Control: no-store`.
+
+### 6.5 New V2 REST Endpoints
+- **`GET /api/defects/export.csv`**:
+  - Supports the exact same filter query params as `GET /api/defects` (`status`, `priority`, `category`, `overdue`, `q`). Invalid filters return `400` JSON error envelope.
+  - Returns `200 OK` with `Content-Type: text/csv; charset=utf-8` and `Content-Disposition: attachment; filename="siteinspect-defects.csv"`.
+  - Columns: `ID,Title,Location,Category,Priority,Status,Assignee,DueDate,Overdue,Description,PhotoCount,CreatedAt,UpdatedAt`.
+  - Protects against CSV formula injection by prefixing cells starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`.
+- **`GET /api/defects/{id}/photos`**:
+  - `200 OK`: `{"photos": [...]}` (never `null`, always `[]`), `400` invalid ID, `404` defect not found.
+- **`POST /api/defects/{id}/photos`**:
+  - Multipart field name: `photo`.
+  - Validates file size (`1` to `5*1024*1024` bytes), sniffs magic bytes via `http.DetectContentType` (and WebP RIFF/WEBP check), allowing ONLY `image/jpeg`, `image/png`, `image/webp`. Rejects SVG, HTML, text, or unsupported types with `422 validation_error` (or `415` if not `multipart/form-data`).
+  - Saves file under `uploadsDir` (default `uploads`, configurable via `UPLOADS_DIR` env var and `handler.NewAPIWithUploads(service, uploadsDir)` or `service.NewWithUploads(repo, uploadsDir)`) using a random 32-hex filename + safe extension (`.jpg`/`.png`/`.webp`). Never uses user-supplied path components.
+  - `201 Created`: `{"photo": {...}}` with `Location: /api/defects/{id}/photos/{photoId}`.
+- **`GET /api/defects/{id}/photos/{photoId}`**:
+  - Streams validated photo file from `uploadsDir`. `400` invalid IDs, `404` if defect or photo not found.
+- **`DELETE /api/defects/{id}/photos/{photoId}`**:
+  - Deletes DB row and removes file from `uploadsDir` (best-effort if already missing). `204 No Content`, `400` invalid IDs, `404` if not found.
+- **Note on `DELETE /api/defects/{id}`**:
+  - Also removes any stored photo files for that defect from `uploadsDir` so orphaned files are not left behind.
+- **`GET /api/defects/{id}/notes`**:
+  - `200 OK`: `{"notes": [...]}` (newest first or oldest first — chronological oldest-first `ORDER BY id ASC` for an activity timeline; never `null`). `400` invalid ID, `404` defect not found.
+- **`POST /api/defects/{id}/notes`**:
+  - JSON body: `{"author": "...", "body": "..."}` (`DisallowUnknownFields()`, `author` optional, `body` required 1–1000 runes).
+  - `201 Created`: `{"note": {...}}`.
+  - Automatic audit note: whenever `PATCH /api/defects/{id}` changes `status`, the service records a `kind: "status_change"` note (e.g. `"Status changed from Open to In progress"`).
+
+### 6.6 V2 Service & Repository Signatures
+- `repository.DefectRepository` additions:
+  - `ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error)`
+  - `GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)`
+  - `CreatePhoto(ctx context.Context, p model.Photo) (model.Photo, error)`
+  - `DeletePhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)`
+  - `ListNotes(ctx context.Context, defectID int) ([]model.Note, error)`
+  - `CreateNote(ctx context.Context, n model.Note) (model.Note, error)`
+- `service.DefectService`:
+  - `New(repo repository.DefectRepository) *DefectService` (defaults `uploadsDir` to `"uploads"` — keeps existing callers compiling!)
+  - `NewWithUploads(repo repository.DefectRepository, uploadsDir string) *DefectService`
+  - `ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error)`
+  - `GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, string, error)` (returns photo metadata + absolute/safe file path)
+  - `AddPhoto(ctx context.Context, defectID int, filename string, data []byte) (model.Photo, error)`
+  - `DeletePhoto(ctx context.Context, defectID, photoID int) error`
+  - `ListNotes(ctx context.Context, defectID int) ([]model.Note, error)`
+  - `AddNote(ctx context.Context, defectID int, author, body string) (model.Note, error)`
