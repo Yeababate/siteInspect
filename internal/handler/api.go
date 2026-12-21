@@ -59,7 +59,8 @@ type createNoteRequest struct {
 }
 
 type analyzeDefectRequest struct {
-	PhotoID int `json:"photo_id"`
+	PhotoID   int  `json:"photo_id"`
+	AllPhotos bool `json:"all_photos"`
 }
 
 func parseFilter(r *http.Request) (model.DefectFilter, error) {
@@ -544,7 +545,19 @@ func (a *API) analyzeDefect(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "photo_id must be a non-negative integer")
 		return
 	}
-	analysis, err := a.defects.AnalyzeDefect(r.Context(), id, req.PhotoID)
+	if req.AllPhotos && req.PhotoID > 0 {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Specify either photo_id or all_photos, not both")
+		return
+	}
+	var (
+		analysis model.Analysis
+		err      error
+	)
+	if req.AllPhotos {
+		analysis, err = a.defects.AnalyzeDefectAllPhotos(r.Context(), id)
+	} else {
+		analysis, err = a.defects.AnalyzeDefect(r.Context(), id, req.PhotoID)
+	}
 	if errors.Is(err, service.ErrNotFound) {
 		writeAPIError(w, http.StatusNotFound, "not_found", "Defect or photo not found")
 		return

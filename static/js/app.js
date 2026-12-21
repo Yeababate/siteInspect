@@ -1583,16 +1583,25 @@
   // ---------------------------------------------------------------------------
   function populateAiPhotoSelect(photos) {
     if (!aiPhotoSelect) return;
-    const prevValue = aiPhotoSelect.value || '0';
+    const prevValue = aiPhotoSelect.value || '';
     const list = Array.isArray(photos) ? photos : [];
     const fragment = document.createDocumentFragment();
+    const hasMulti = list.length >= 2;
+
+    if (hasMulti) {
+      const allOpt = document.createElement('option');
+      allOpt.value = 'all';
+      const count = Math.min(list.length, 4);
+      allOpt.textContent = 'All attached photos (multi-angle, ' + count + ')';
+      fragment.appendChild(allOpt);
+    }
 
     const autoOpt = document.createElement('option');
     autoOpt.value = '0';
     autoOpt.textContent = 'Auto (latest photo or text)';
     fragment.appendChild(autoOpt);
 
-    let hasPrev = prevValue === '0';
+    let hasPrev = prevValue === '0' || (hasMulti && prevValue === 'all');
     for (const photo of list) {
       const opt = document.createElement('option');
       const val = String(photo.id);
@@ -1605,7 +1614,11 @@
     }
 
     aiPhotoSelect.replaceChildren(fragment);
-    aiPhotoSelect.value = hasPrev ? prevValue : '0';
+    if (hasPrev && prevValue !== '') {
+      aiPhotoSelect.value = prevValue;
+    } else {
+      aiPhotoSelect.value = hasMulti ? 'all' : '0';
+    }
   }
 
   function describeAnalysisEngine(rawEngine) {
@@ -2173,11 +2186,19 @@
       showInlineError(aiError, '');
 
       const id = editingId;
-      const selectedPhotoId = aiPhotoSelect ? Number(aiPhotoSelect.value || 0) : 0;
-      const payload = selectedPhotoId > 0 ? { photo_id: selectedPhotoId } : {};
+      const rawSelection = aiPhotoSelect ? aiPhotoSelect.value : '0';
+      let payload = {};
+      if (rawSelection === 'all') {
+        payload = { all_photos: true };
+      } else {
+        const selectedPhotoId = Number(rawSelection || 0);
+        if (selectedPhotoId > 0) {
+          payload = { photo_id: selectedPhotoId };
+        }
+      }
 
       aiAnalyzeBtn.disabled = true;
-      aiAnalyzeBtn.textContent = 'Analyzing…';
+      aiAnalyzeBtn.textContent = rawSelection === 'all' ? 'Analyzing multiple angles…' : 'Analyzing…';
 
       try {
         const data = await apiFetch('/api/defects/' + id + '/analyze', {

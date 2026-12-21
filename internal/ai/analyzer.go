@@ -27,9 +27,22 @@ const (
 	geminiTimeout      = 15 * time.Second
 	defaultOllamaURL   = "http://127.0.0.1:11434"
 	defaultOllamaModel = "gemma3:4b"
-	ollamaTimeout      = 60 * time.Second
+	ollamaTimeout      = 120 * time.Second
 	maxAnalysisDim     = 256
+	maxMultiPhotos     = 4
 )
+
+// PhotoInput holds raw image bytes and validated MIME type for multi-angle analysis.
+type PhotoInput struct {
+	Data        []byte
+	ContentType string
+}
+
+// MultiPhotoAnalyzer is an optional extension of Analyzer supporting multiple
+// photos of the same defect taken from different angles.
+type MultiPhotoAnalyzer interface {
+	AnalyzePhotos(ctx context.Context, defect model.Defect, photos []PhotoInput) (model.Analysis, error)
+}
 
 // Config configures optional vision AI providers for the Analyzer.
 type Config struct {
@@ -112,8 +125,19 @@ type hybridAnalyzer struct {
 }
 
 func (h *hybridAnalyzer) Analyze(ctx context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
+	var photos []PhotoInput
+	if len(photoData) > 0 {
+		photos = []PhotoInput{{Data: photoData, ContentType: contentType}}
+	}
+	return h.AnalyzePhotos(ctx, defect, photos)
+}
+
+func (h *hybridAnalyzer) AnalyzePhotos(ctx context.Context, defect model.Defect, photos []PhotoInput) (model.Analysis, error) {
+	if len(photos) > maxMultiPhotos {
+		photos = photos[len(photos)-maxMultiPhotos:]
+	}
 	if h.apiKey != "" {
-		analysis, err := h.analyzeGemini(ctx, defect, photoData, contentType)
+		analysis, err := h.analyzeGeminiPhotos(ctx, defect, photos)
 		if err == nil {
 			return analysis, nil
 		}
@@ -125,24 +149,37 @@ func (h *hybridAnalyzer) Analyze(ctx context.Context, defect model.Defect, photo
 	}
 
 	if h.ollamaModel != "" && isValidHTTPURL(h.ollamaURL) {
-		analysis, err := h.analyzeOllama(ctx, defect, photoData, contentType)
+		analysis, err := h.analyzeOllamaPhotos(ctx, defect, photos)
 		if err == nil {
-			return guardVisionGraphicHallucination(analysis, defect, photoData), nil
+			return guardVisionGraphicHallucinationPhotos(analysis, defect, photos), nil
 		}
 		slog.Warn("ollama vision analysis failed; falling back to local-cv", "error", err)
 	}
 
-	return h.fallback.Analyze(ctx, defect, photoData, contentType)
+	return h.fallback.AnalyzePhotos(ctx, defect, photos)
 }
 
-// guardVisionGraphicHallucination catches small vision models (e.g. 4B) that
-// hallucinate construction cracks on flat/dark-background logos due to text bias.
-func guardVisionGraphicHallucination(analysis model.Analysis, defect model.Defect, photoData []byte) model.Analysis {
-	if !analysis.CrackDetected || len(photoData) == 0 {
+// guardVisionGraphicHallucinationPhotos catches small vision models (e.g. 4B) that
+// hallucinate construction cracks when ALL supplied photos are flat/dark-background logos.
+func guardVisionGraphicHallucinationPhotos(analysis model.Analysis, defect model.Defect, photos []PhotoInput) model.Analysis {
+	if !analysis.CrackDetected || len(photos) == 0 {
 		return analysis
 	}
-	metrics := analyzeImageCV(photoData)
-	if !metrics.decoded || metrics.pattern != "Non-construction / Graphic image" {
+	decodedCount := 0
+	graphicCount := 0
+	for _, p := range photos {
+		if len(p.Data) == 0 {
+			continue
+		}
+		metrics := analyzeImageCV(p.Data)
+		if metrics.decoded {
+			decodedCount++
+			if metrics.pattern == "Non-construction / Graphic image" {
+				graphicCount++
+			}
+		}
+	}
+	if decodedCount == 0 || graphicCount != decodedCount {
 		return analysis
 	}
 	return model.Analysis{
@@ -234,19 +271,21 @@ type ollamaChatResponse struct {
 	} `json:"message"`
 }
 
-func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
+func (h *hybridAnalyzer) analyzeGeminiPhotos(ctx context.Context, defect model.Defect, photos []PhotoInput) (model.Analysis, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, geminiTimeout)
 	defer cancel()
 
-	prompt := buildVisionPrompt(defect, len(photoData) > 0)
+	prompt := buildVisionPromptCount(defect, len(photos))
 	parts := []geminiPart{{Text: prompt}}
-	if len(photoData) > 0 && contentType != "" {
-		parts = append(parts, geminiPart{
-			InlineData: &geminiInlineData{
-				MimeType: contentType,
-				Data:     base64.StdEncoding.EncodeToString(photoData),
-			},
-		})
+	for _, p := range photos {
+		if len(p.Data) > 0 && p.ContentType != "" {
+			parts = append(parts, geminiPart{
+				InlineData: &geminiInlineData{
+					MimeType: p.ContentType,
+					Data:     base64.StdEncoding.EncodeToString(p.Data),
+				},
+			})
+		}
 	}
 
 	payload := geminiRequest{
@@ -298,17 +337,19 @@ func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect,
 	return parseVisionAnalysis(gResp.Candidates[0].Content.Parts[0].Text, defect, "gemini-vision:"+h.modelName)
 }
 
-func (h *hybridAnalyzer) analyzeOllama(ctx context.Context, defect model.Defect, photoData []byte, _ string) (model.Analysis, error) {
+func (h *hybridAnalyzer) analyzeOllamaPhotos(ctx context.Context, defect model.Defect, photos []PhotoInput) (model.Analysis, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, ollamaTimeout)
 	defer cancel()
 
-	prompt := buildVisionPrompt(defect, len(photoData) > 0)
+	prompt := buildVisionPromptCount(defect, len(photos))
 	msg := ollamaChatMessage{
 		Role:    "user",
 		Content: prompt,
 	}
-	if len(photoData) > 0 {
-		msg.Images = []string{base64.StdEncoding.EncodeToString(photoData)}
+	for _, p := range photos {
+		if len(p.Data) > 0 {
+			msg.Images = append(msg.Images, base64.StdEncoding.EncodeToString(p.Data))
+		}
 	}
 
 	payload := ollamaChatRequest{
@@ -425,10 +466,20 @@ func buildGeminiPrompt(defect model.Defect, hasPhoto bool) string {
 }
 
 func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
+	if hasPhoto {
+		return buildVisionPromptCount(defect, 1)
+	}
+	return buildVisionPromptCount(defect, 0)
+}
+
+func buildVisionPromptCount(defect model.Defect, photoCount int) string {
 	var b strings.Builder
 	b.WriteString("You are a construction site inspection AI specializing in structural crack detection and general building defect remediation (including cracks, water damage, mold, rust/corrosion, concrete spalling, exposed wiring, and site safety hazards).\n")
-	if hasPhoto {
-		b.WriteString("FIRST, look strictly at the pixels of the attached image — IGNORE the defect title/description when deciding what is in the photo.\n")
+	if photoCount > 0 {
+		if photoCount > 1 {
+			fmt.Fprintf(&b, "You are given %d photos of the same defect taken from different angles. Cross-reference all %d angles to improve accuracy and distinguish real structural/surface damage from shadows, reflections, or non-construction images.\n", photoCount, photoCount)
+		}
+		b.WriteString("FIRST, look strictly at the pixels of the attached image(s) — IGNORE the defect title/description when deciding what is in the photo(s).\n")
 		b.WriteString("Set \"visual_description\" to what is literally shown in the image, and set \"is_construction_surface\" to true ONLY if it is a real photograph of a building/construction surface, structure, or installation.\n")
 		b.WriteString("Do NOT assume a crack or wall exists just because the defect title mentions one. If the image is a logo, band emblem, graphic, illustration, screenshot, text, or non-construction object, you MUST return:\n")
 		b.WriteString(`- "is_construction_surface": false, "crack_detected": false, "severity": "None", "confidence": 0.05 (must be <= 0.15), "crack_coverage_pct": 0, "pattern": "Non-construction / Graphic image", "safety_flag": false, "safety_note": ""` + "\n")
@@ -494,6 +545,61 @@ type cvMetrics struct {
 	confidence    float64
 	coveragePct   float64
 	pattern       string
+}
+
+func (l *localCVAnalyzer) AnalyzePhotos(ctx context.Context, defect model.Defect, photos []PhotoInput) (model.Analysis, error) {
+	if len(photos) == 0 {
+		return l.Analyze(ctx, defect, nil, "")
+	}
+	if len(photos) == 1 {
+		return l.Analyze(ctx, defect, photos[0].Data, photos[0].ContentType)
+	}
+	if len(photos) > maxMultiPhotos {
+		photos = photos[len(photos)-maxMultiPhotos:]
+	}
+	severityRank := map[string]int{"None": 0, "Hairline": 1, "Moderate": 2, "Severe": 3}
+	var (
+		best           *model.Analysis
+		bestReal       *model.Analysis
+		realCount      int
+		realCovSum     float64
+		detectedAngles int
+	)
+	for _, p := range photos {
+		res, err := l.Analyze(ctx, defect, p.Data, p.ContentType)
+		if err != nil {
+			continue
+		}
+		cp := res
+		if best == nil || cp.Confidence > best.Confidence {
+			best = &cp
+		}
+		if cp.Pattern != "Non-construction / Graphic image" {
+			realCount++
+			realCovSum += cp.CrackCoveragePct
+			if cp.CrackDetected {
+				detectedAngles++
+			}
+			if bestReal == nil ||
+				severityRank[cp.Severity] > severityRank[bestReal.Severity] ||
+				(severityRank[cp.Severity] == severityRank[bestReal.Severity] && cp.Confidence > bestReal.Confidence) {
+				bestReal = &cp
+			}
+		}
+	}
+	if bestReal != nil {
+		out := *bestReal
+		out.CrackCoveragePct = round2(realCovSum / float64(realCount))
+		if detectedAngles >= 2 {
+			out.Confidence = round2(clamp(out.Confidence+0.05, 0, 0.96))
+		}
+		out.Summary = fmt.Sprintf("Multi-angle CV analysis across %d photos: %s", len(photos), out.Summary)
+		return out, nil
+	}
+	if best != nil {
+		return *best, nil
+	}
+	return l.Analyze(ctx, defect, nil, "")
 }
 
 func (l *localCVAnalyzer) Analyze(_ context.Context, defect model.Defect, photoData []byte, _ string) (model.Analysis, error) {

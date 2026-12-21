@@ -431,6 +431,56 @@ func (s *DefectService) AnalyzeDefect(ctx context.Context, defectID, photoID int
 	return s.repository.SaveAnalysis(ctx, result)
 }
 
+const maxMultiAnalyzePhotos = 4
+
+func (s *DefectService) AnalyzeDefectAllPhotos(ctx context.Context, defectID int) (model.Analysis, error) {
+	if defectID <= 0 {
+		return model.Analysis{}, ErrNotFound
+	}
+	defect, err := s.repository.GetByID(ctx, defectID)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	photos, err := s.repository.ListPhotos(ctx, defectID)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	if len(photos) > maxMultiAnalyzePhotos {
+		photos = photos[len(photos)-maxMultiAnalyzePhotos:]
+	}
+	inputs := make([]ai.PhotoInput, 0, len(photos))
+	for _, p := range photos {
+		fullPath, err := s.safePhotoPath(p.StorageName)
+		if err != nil {
+			continue
+		}
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			continue
+		}
+		inputs = append(inputs, ai.PhotoInput{Data: data, ContentType: p.ContentType})
+	}
+
+	var result model.Analysis
+	if multi, ok := s.analyzer.(ai.MultiPhotoAnalyzer); ok {
+		result, err = multi.AnalyzePhotos(ctx, defect, inputs)
+	} else if len(inputs) > 0 {
+		last := inputs[len(inputs)-1]
+		result, err = s.analyzer.Analyze(ctx, defect, last.Data, last.ContentType)
+	} else {
+		result, err = s.analyzer.Analyze(ctx, defect, nil, "")
+	}
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	result.DefectID = defectID
+	result.PhotoID = 0
+	if result.Recommendations == nil {
+		result.Recommendations = make([]string, 0)
+	}
+	return s.repository.SaveAnalysis(ctx, result)
+}
+
 func (s *DefectService) LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error) {
 	if defectID <= 0 {
 		return nil, ErrNotFound
