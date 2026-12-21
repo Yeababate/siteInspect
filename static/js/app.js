@@ -1586,22 +1586,31 @@
     const prevValue = aiPhotoSelect.value || '';
     const list = Array.isArray(photos) ? photos : [];
     const fragment = document.createDocumentFragment();
+
+    if (list.length === 0) {
+      const textOpt = document.createElement('option');
+      textOpt.value = '0';
+      textOpt.textContent = 'Text only (no photos)';
+      fragment.appendChild(textOpt);
+      aiPhotoSelect.replaceChildren(fragment);
+      aiPhotoSelect.value = '0';
+      return;
+    }
+
     const hasMulti = list.length >= 2;
+    let hasPrev = false;
 
     if (hasMulti) {
       const allOpt = document.createElement('option');
       allOpt.value = 'all';
       const count = Math.min(list.length, 4);
-      allOpt.textContent = 'All attached photos (multi-angle, ' + count + ')';
+      allOpt.textContent = 'All photos (multi-angle, ' + count + ')';
       fragment.appendChild(allOpt);
+      if (prevValue === 'all') {
+        hasPrev = true;
+      }
     }
 
-    const autoOpt = document.createElement('option');
-    autoOpt.value = '0';
-    autoOpt.textContent = 'Auto (latest photo or text)';
-    fragment.appendChild(autoOpt);
-
-    let hasPrev = prevValue === '0' || (hasMulti && prevValue === 'all');
     for (const photo of list) {
       const opt = document.createElement('option');
       const val = String(photo.id);
@@ -1617,7 +1626,7 @@
     if (hasPrev && prevValue !== '') {
       aiPhotoSelect.value = prevValue;
     } else {
-      aiPhotoSelect.value = hasMulti ? 'all' : '0';
+      aiPhotoSelect.value = hasMulti ? 'all' : String(list[0].id);
     }
   }
 
