@@ -385,12 +385,12 @@ func parseVisionAnalysis(rawText string, defect model.Defect, engine string) (mo
 	suggestedCategory := normalizeCategory(parsed.SuggestedCategory, defect.Category)
 	suggestedPriority := normalizePriority(parsed.SuggestedPriority, defect.Priority)
 	pattern := strings.TrimSpace(parsed.Pattern)
+	contradictsNonConstruction := (parsed.IsConstructionSurface != nil && *parsed.IsConstructionSurface) || parsed.CrackDetected
+	if contradictsNonConstruction && strings.EqualFold(pattern, "Non-construction / Graphic image") {
+		pattern = inferConstructionPattern(parsed.Summary+" "+parsed.VisualDescription, parsed.CrackDetected)
+	}
 	if pattern == "" {
-		if parsed.CrackDetected {
-			pattern = "Linear / Structural"
-		} else {
-			pattern = "No obvious cracking"
-		}
+		pattern = inferConstructionPattern(parsed.Summary+" "+parsed.VisualDescription, parsed.CrackDetected)
 	}
 
 	recs := cleanRecommendations(parsed.Recommendations)
@@ -446,7 +446,7 @@ func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
 - "severity": one of "None", "Hairline", "Moderate", "Severe"
 - "confidence": number from 0.0 to 1.0
 - "crack_coverage_pct": number from 0.0 to 100.0
-- "pattern": one of "Linear / Structural", "Map / Crazing", "Surface Staining / Moisture", "No obvious cracking", "Non-construction / Graphic image"
+- "pattern": one of "Linear / Structural", "Map / Crazing", "Hole / Spalling / Impact Damage", "Surface Staining / Moisture", "Installation / Safety Defect", "No obvious cracking", or "Non-construction / Graphic image" (use "Non-construction / Graphic image" ONLY when is_construction_surface is false)
 - "suggested_category": one of "General", "Structural", "Electrical", "Plumbing", "HVAC", "Finishing", "Safety"
 - "suggested_priority": one of "Low", "Medium", "High"
 - "safety_flag": boolean
@@ -454,6 +454,22 @@ func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
 - "summary": concise 1-2 sentence technical summary
 - "recommendations": array of 3 to 5 concrete, trade-specific remediation steps`)
 	return b.String()
+}
+
+func inferConstructionPattern(text string, crackDetected bool) string {
+	lower := strings.ToLower(text)
+	switch {
+	case hasAny(lower, "hole", "holes", "puncture", "spall", "spalling", "chip", "dent", "cavity", "broken drywall", "impact"):
+		return "Hole / Spalling / Impact Damage"
+	case hasAny(lower, "stain", "moisture", "damp", "water", "leak", "mold", "mould", "rust", "corrosion", "efflorescence"):
+		return "Surface Staining / Moisture"
+	case hasAny(lower, "wire", "wiring", "electrical", "outlet", "panel", "guardrail", "handrail", "safety", "exposed cable"):
+		return "Installation / Safety Defect"
+	case crackDetected:
+		return "Linear / Structural"
+	default:
+		return "No obvious cracking"
+	}
 }
 
 func stripCodeFences(s string) string {
