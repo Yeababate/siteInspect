@@ -127,12 +127,42 @@ func (h *hybridAnalyzer) Analyze(ctx context.Context, defect model.Defect, photo
 	if h.ollamaModel != "" && isValidHTTPURL(h.ollamaURL) {
 		analysis, err := h.analyzeOllama(ctx, defect, photoData, contentType)
 		if err == nil {
-			return analysis, nil
+			return guardVisionGraphicHallucination(analysis, defect, photoData), nil
 		}
 		slog.Warn("ollama vision analysis failed; falling back to local-cv", "error", err)
 	}
 
 	return h.fallback.Analyze(ctx, defect, photoData, contentType)
+}
+
+// guardVisionGraphicHallucination catches small vision models (e.g. 4B) that
+// hallucinate construction cracks on flat/dark-background logos due to text bias.
+func guardVisionGraphicHallucination(analysis model.Analysis, defect model.Defect, photoData []byte) model.Analysis {
+	if !analysis.CrackDetected || len(photoData) == 0 {
+		return analysis
+	}
+	metrics := analyzeImageCV(photoData)
+	if !metrics.decoded || metrics.pattern != "Non-construction / Graphic image" {
+		return analysis
+	}
+	return model.Analysis{
+		Engine:            analysis.Engine,
+		CrackDetected:     false,
+		Severity:          "None",
+		Confidence:        0.15,
+		CrackCoveragePct:  0,
+		Pattern:           "Non-construction / Graphic image",
+		SuggestedCategory: normalizeCategory(defect.Category, "General"),
+		SuggestedPriority: normalizePriority(defect.Priority, "Low"),
+		SafetyFlag:        false,
+		SafetyNote:        "",
+		Summary:           "The uploaded image appears to be a graphic, logo, or non-construction image rather than a building surface. Upload a clear, well-lit photo of the actual construction surface for crack detection.",
+		Recommendations: []string{
+			"Verify that the attached file is a real site inspection photograph rather than a logo, icon, or screenshot.",
+			"Capture a well-lit, focused photo of the building surface showing surrounding wall/slab texture.",
+			"Re-run AI analysis after attaching a construction surface photo.",
+		},
+	}
 }
 
 type geminiRequest struct {
@@ -170,17 +200,19 @@ type geminiResponse struct {
 }
 
 type visionAnalysisPayload struct {
-	CrackDetected     bool     `json:"crack_detected"`
-	Severity          string   `json:"severity"`
-	Confidence        float64  `json:"confidence"`
-	CrackCoveragePct  float64  `json:"crack_coverage_pct"`
-	Pattern           string   `json:"pattern"`
-	SuggestedCategory string   `json:"suggested_category"`
-	SuggestedPriority string   `json:"suggested_priority"`
-	SafetyFlag        bool     `json:"safety_flag"`
-	SafetyNote        string   `json:"safety_note"`
-	Summary           string   `json:"summary"`
-	Recommendations   []string `json:"recommendations"`
+	VisualDescription     string   `json:"visual_description"`
+	IsConstructionSurface *bool    `json:"is_construction_surface"`
+	CrackDetected         bool     `json:"crack_detected"`
+	Severity              string   `json:"severity"`
+	Confidence            float64  `json:"confidence"`
+	CrackCoveragePct      float64  `json:"crack_coverage_pct"`
+	Pattern               string   `json:"pattern"`
+	SuggestedCategory     string   `json:"suggested_category"`
+	SuggestedPriority     string   `json:"suggested_priority"`
+	SafetyFlag            bool     `json:"safety_flag"`
+	SafetyNote            string   `json:"safety_note"`
+	Summary               string   `json:"summary"`
+	Recommendations       []string `json:"recommendations"`
 }
 
 type ollamaChatRequest struct {
@@ -337,6 +369,18 @@ func parseVisionAnalysis(rawText string, defect model.Defect, engine string) (mo
 		return model.Analysis{}, errors.New("vision model returned empty summary")
 	}
 
+	if parsed.IsConstructionSurface != nil && !*parsed.IsConstructionSurface {
+		parsed.CrackDetected = false
+		parsed.Severity = "None"
+		parsed.CrackCoveragePct = 0
+		parsed.Pattern = "Non-construction / Graphic image"
+		parsed.SafetyFlag = false
+		parsed.SafetyNote = ""
+		if parsed.Confidence > 0.15 {
+			parsed.Confidence = 0.10
+		}
+	}
+
 	severity := normalizeSeverity(parsed.Severity, parsed.CrackDetected)
 	suggestedCategory := normalizeCategory(parsed.SuggestedCategory, defect.Category)
 	suggestedPriority := normalizePriority(parsed.SuggestedPriority, defect.Priority)
@@ -384,9 +428,10 @@ func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
 	var b strings.Builder
 	b.WriteString("You are a construction site inspection AI specializing in structural crack detection and general building defect remediation (including cracks, water damage, mold, rust/corrosion, concrete spalling, exposed wiring, and site safety hazards).\n")
 	if hasPhoto {
-		b.WriteString("FIRST, verify whether the attached image depicts a real construction or building surface, structure, or installation.\n")
-		b.WriteString("If the image is a logo, graphic, illustration, screenshot, text, or non-construction object, you MUST return:\n")
-		b.WriteString(`- "crack_detected": false, "severity": "None", "confidence": 0.05 (must be <= 0.15), "crack_coverage_pct": 0, "pattern": "Non-construction / Graphic image", "safety_flag": false, "safety_note": ""` + "\n")
+		b.WriteString("FIRST, look strictly at the pixels of the attached image — IGNORE the defect title/description when deciding what is in the photo.\n")
+		b.WriteString("Set \"visual_description\" to what is literally shown in the image, and set \"is_construction_surface\" to true ONLY if it is a real photograph of a building/construction surface, structure, or installation.\n")
+		b.WriteString("Do NOT assume a crack or wall exists just because the defect title mentions one. If the image is a logo, band emblem, graphic, illustration, screenshot, text, or non-construction object, you MUST return:\n")
+		b.WriteString(`- "is_construction_surface": false, "crack_detected": false, "severity": "None", "confidence": 0.05 (must be <= 0.15), "crack_coverage_pct": 0, "pattern": "Non-construction / Graphic image", "safety_flag": false, "safety_note": ""` + "\n")
 		b.WriteString("and explain in \"summary\" that the uploaded image does not appear to be a construction surface.\n")
 		b.WriteString("Otherwise, analyze the attached site inspection photo together with the defect metadata for structural cracks AND any other visible construction defects (water damage, moisture/mold, rust, spalling, exposed wiring, or safety hazards).\n")
 	} else {
@@ -395,6 +440,8 @@ func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
 	fmt.Fprintf(&b, "Defect metadata:\n- Title: %s\n- Location: %s\n- Description: %s\n- Current Category: %s\n- Current Priority: %s\n\n",
 		defect.Title, defect.Location, defect.Description, defect.Category, defect.Priority)
 	b.WriteString(`Return strictly a single JSON object with keys:
+- "visual_description": brief literal description of what is visible in the image
+- "is_construction_surface": boolean (true only if the photo depicts a real construction/building surface or installation)
 - "crack_detected": boolean
 - "severity": one of "None", "Hairline", "Moderate", "Severe"
 - "confidence": number from 0.0 to 1.0
