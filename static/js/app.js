@@ -1680,8 +1680,29 @@
 
     if (aiCrackBadge) {
       const detected = Boolean(analysis.crack_detected);
+      const pattern = analysis.pattern || '';
       aiCrackBadge.dataset.detected = detected ? 'true' : 'false';
-      aiCrackBadge.textContent = detected ? 'Crack Detected' : 'No Crack Detected';
+      if (pattern === 'Non-construction / Graphic image') {
+        aiCrackBadge.textContent = 'Non-Construction Image';
+      } else if (detected) {
+        if (pattern === 'Hole / Spalling / Impact Damage') {
+          aiCrackBadge.textContent = 'Hole / Damage Detected';
+        } else if (pattern === 'Surface Staining / Moisture') {
+          aiCrackBadge.textContent = 'Moisture / Stain Detected';
+        } else if (pattern === 'Installation / Safety Defect') {
+          aiCrackBadge.textContent = 'Defect Detected';
+        } else {
+          aiCrackBadge.textContent = 'Crack Detected';
+        }
+      } else if (pattern === 'Hole / Spalling / Impact Damage') {
+        aiCrackBadge.textContent = 'Hole / Damage Noted';
+      } else if (pattern === 'Surface Staining / Moisture') {
+        aiCrackBadge.textContent = 'Moisture / Stain Noted';
+      } else if (pattern === 'Installation / Safety Defect') {
+        aiCrackBadge.textContent = 'Defect Noted';
+      } else {
+        aiCrackBadge.textContent = 'No Defect Detected';
+      }
     }
 
     if (aiSeverityBadge) {
