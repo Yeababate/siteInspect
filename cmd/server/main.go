@@ -14,6 +14,7 @@ import (
 	"syscall"
 	"time"
 
+	"siteinspect/internal/ai"
 	"siteinspect/internal/handler"
 	"siteinspect/internal/middleware"
 	"siteinspect/internal/repository"
@@ -40,7 +41,9 @@ func run() error {
 		return fmt.Errorf("open database: %w", err)
 	}
 	defer repo.Close()
-	defects := service.NewWithUploads(repo, env("UPLOADS_DIR", "uploads"))
+	uploadsDir := env("UPLOADS_DIR", "uploads")
+	analyzer := ai.New(os.Getenv("GEMINI_API_KEY"), env("GEMINI_MODEL", "gemini-2.5-flash"))
+	defects := service.NewWithDeps(repo, uploadsDir, analyzer)
 	pages, err := handler.New(defects, "templates")
 	if err != nil {
 		return fmt.Errorf("load templates: %w", err)

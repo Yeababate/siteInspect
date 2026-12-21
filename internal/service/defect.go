@@ -15,6 +15,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"siteinspect/internal/ai"
 	"siteinspect/internal/model"
 	"siteinspect/internal/repository"
 )
@@ -32,6 +33,7 @@ var (
 type DefectService struct {
 	repository repository.DefectRepository
 	uploadsDir string
+	analyzer   ai.Analyzer
 }
 
 func New(repo repository.DefectRepository) *DefectService {
@@ -39,10 +41,17 @@ func New(repo repository.DefectRepository) *DefectService {
 }
 
 func NewWithUploads(repo repository.DefectRepository, uploadsDir string) *DefectService {
+	return NewWithDeps(repo, uploadsDir, ai.New("", ""))
+}
+
+func NewWithDeps(repo repository.DefectRepository, uploadsDir string, analyzer ai.Analyzer) *DefectService {
 	if strings.TrimSpace(uploadsDir) == "" {
 		uploadsDir = "uploads"
 	}
-	return &DefectService{repository: repo, uploadsDir: uploadsDir}
+	if analyzer == nil {
+		analyzer = ai.New("", "")
+	}
+	return &DefectService{repository: repo, uploadsDir: uploadsDir, analyzer: analyzer}
 }
 
 func (s *DefectService) List(ctx context.Context) ([]model.Defect, error) {
@@ -355,6 +364,78 @@ func (s *DefectService) AddNote(ctx context.Context, defectID int, author, body 
 		Author:   author,
 		Body:     cleanBody,
 	})
+}
+
+func (s *DefectService) AnalyzeDefect(ctx context.Context, defectID, photoID int) (model.Analysis, error) {
+	if defectID <= 0 {
+		return model.Analysis{}, ErrNotFound
+	}
+	if photoID < 0 {
+		return model.Analysis{}, ErrValidation
+	}
+	defect, err := s.repository.GetByID(ctx, defectID)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+
+	var (
+		usedPhotoID int
+		photoData   []byte
+		contentType string
+	)
+	if photoID > 0 {
+		photo, err := s.repository.GetPhoto(ctx, defectID, photoID)
+		if err != nil {
+			return model.Analysis{}, err
+		}
+		fullPath, err := s.safePhotoPath(photo.StorageName)
+		if err != nil {
+			return model.Analysis{}, err
+		}
+		data, err := os.ReadFile(fullPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				return model.Analysis{}, ErrNotFound
+			}
+			return model.Analysis{}, fmt.Errorf("read photo file: %w", err)
+		}
+		usedPhotoID = photo.ID
+		photoData = data
+		contentType = photo.ContentType
+	} else {
+		photos, err := s.repository.ListPhotos(ctx, defectID)
+		if err != nil {
+			return model.Analysis{}, err
+		}
+		if len(photos) > 0 {
+			latest := photos[len(photos)-1]
+			if fullPath, err := s.safePhotoPath(latest.StorageName); err == nil {
+				if data, err := os.ReadFile(fullPath); err == nil {
+					usedPhotoID = latest.ID
+					photoData = data
+					contentType = latest.ContentType
+				}
+			}
+		}
+	}
+
+	result, err := s.analyzer.Analyze(ctx, defect, photoData, contentType)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	result.DefectID = defectID
+	result.PhotoID = usedPhotoID
+	if result.Recommendations == nil {
+		result.Recommendations = make([]string, 0)
+	}
+	return s.repository.SaveAnalysis(ctx, result)
+}
+
+func (s *DefectService) LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error) {
+	if defectID <= 0 {
+		return nil, ErrNotFound
+	}
+	return s.repository.LatestAnalysis(ctx, defectID)
 }
 
 func (s *DefectService) safePhotoPath(storageName string) (string, error) {

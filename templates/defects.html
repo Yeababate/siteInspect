@@ -383,6 +383,69 @@
           <div id="photos-gallery" class="photos-gallery photo-grid"></div>
         </section>
 
+        <section id="ai-section" class="modal-section" aria-labelledby="ai-heading">
+          <div class="modal-section-header">
+            <h3 id="ai-heading">AI Crack Detection &amp; Suggestions</h3>
+            <span id="ai-engine-badge" class="ai-engine-badge" hidden></span>
+          </div>
+          <p id="ai-error" class="form-error is-hidden" role="alert"></p>
+          <div class="ai-controls">
+            <label for="ai-photo-select" class="sr-only">Photo to analyze</label>
+            <select id="ai-photo-select" class="ai-photo-select" aria-label="Photo to analyze">
+              <option value="0">Auto (latest photo or text)</option>
+            </select>
+            <button type="button" id="ai-analyze-btn" class="button">Analyze for Cracks &amp; Suggestions</button>
+          </div>
+          <p id="ai-empty" class="modal-empty ai-empty">Run AI crack detection on an attached site photo or defect description for severity scoring, trade/priority suggestions, and remediation steps.</p>
+          <div id="ai-results" class="ai-card" hidden>
+            <div class="ai-status-row">
+              <div class="ai-badges">
+                <span id="ai-crack-badge" class="ai-badge" data-detected="false"></span>
+                <span id="ai-severity-badge" class="ai-badge" data-severity="None"></span>
+              </div>
+              <div class="ai-metrics">
+                <span class="ai-metric">
+                  <span class="ai-metric-label">Pattern</span>
+                  <strong id="ai-pattern">—</strong>
+                </span>
+                <span class="ai-metric">
+                  <span class="ai-metric-label">Coverage</span>
+                  <strong id="ai-coverage">0.0%</strong>
+                </span>
+              </div>
+              <div class="ai-confidence">
+                <div class="ai-confidence-head">
+                  <span class="ai-metric-label">Confidence</span>
+                  <span id="ai-confidence-label" class="ai-confidence-label">0%</span>
+                </div>
+                <progress id="ai-confidence-bar" class="ai-confidence-bar" value="0" max="100"></progress>
+              </div>
+            </div>
+            <div id="ai-safety-alert" class="ai-safety-alert" role="alert" hidden></div>
+            <p id="ai-summary" class="ai-summary"></p>
+            <div class="ai-suggestions-bar">
+              <div class="ai-suggestions-meta">
+                <span class="ai-suggestion-item">
+                  <span class="ai-metric-label">Suggested trade</span>
+                  <span id="ai-suggested-category" class="category-tag" data-category="General">General</span>
+                </span>
+                <span class="ai-suggestion-item">
+                  <span class="ai-metric-label">Suggested priority</span>
+                  <span id="ai-suggested-priority" class="badge" data-priority="Medium">Medium</span>
+                </span>
+              </div>
+              <button type="button" id="ai-apply-btn" class="button-secondary">Apply Suggestions</button>
+            </div>
+            <div class="ai-remediation">
+              <div class="ai-remediation-header">
+                <span class="ai-metric-label">Remediation checklist</span>
+                <button type="button" id="ai-save-note-btn" class="button-secondary">Save AI Report to Notes</button>
+              </div>
+              <ul id="ai-recommendations" class="ai-recommendations"></ul>
+            </div>
+          </div>
+        </section>
+
         <section class="modal-section" aria-labelledby="notes-heading">
           <div class="modal-section-header">
             <h3 id="notes-heading">Activity log &amp; field notes</h3>

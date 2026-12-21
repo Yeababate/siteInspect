@@ -7,35 +7,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"testing"
 
+	"siteinspect/internal/ai"
 	"siteinspect/internal/model"
 	"siteinspect/internal/repository"
 )
 
 type stubRepo struct {
-	defects     map[int]model.Defect
-	photos      map[int]model.Photo
-	notes       []model.Note
-	nextID      int
-	nextPhotoID int
-	nextNoteID  int
-	lastCreate  model.Defect
-	lastFilter  model.DefectFilter
-	lastUpdate  model.DefectUpdate
-	called      bool
+	defects        map[int]model.Defect
+	photos         map[int]model.Photo
+	notes          []model.Note
+	analyses       []model.Analysis
+	nextID         int
+	nextPhotoID    int
+	nextNoteID     int
+	nextAnalysisID int
+	lastCreate     model.Defect
+	lastFilter     model.DefectFilter
+	lastUpdate     model.DefectUpdate
+	called         bool
 }
 
 var _ repository.DefectRepository = (*stubRepo)(nil)
 
 func newStubRepo() *stubRepo {
 	return &stubRepo{
-		defects:     make(map[int]model.Defect),
-		photos:      make(map[int]model.Photo),
-		nextID:      1,
-		nextPhotoID: 1,
-		nextNoteID:  1,
+		defects:        make(map[int]model.Defect),
+		photos:         make(map[int]model.Photo),
+		nextID:         1,
+		nextPhotoID:    1,
+		nextNoteID:     1,
+		nextAnalysisID: 1,
 	}
 }
 
@@ -133,6 +138,13 @@ func (r *stubRepo) Delete(_ context.Context, id int) error {
 		}
 	}
 	r.notes = kept
+	keptAnalyses := r.analyses[:0]
+	for _, a := range r.analyses {
+		if a.DefectID != id {
+			keptAnalyses = append(keptAnalyses, a)
+		}
+	}
+	r.analyses = keptAnalyses
 	return nil
 }
 
@@ -144,6 +156,7 @@ func (r *stubRepo) ListPhotos(_ context.Context, defectID int) ([]model.Photo, e
 			out = append(out, p)
 		}
 	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
 	return out, nil
 }
 
@@ -206,6 +219,59 @@ func (r *stubRepo) CreateNote(_ context.Context, n model.Note) (model.Note, erro
 	}
 	r.notes = append(r.notes, n)
 	return n, nil
+}
+
+func (r *stubRepo) SaveAnalysis(_ context.Context, a model.Analysis) (model.Analysis, error) {
+	r.called = true
+	if _, ok := r.defects[a.DefectID]; !ok {
+		return model.Analysis{}, repository.ErrNotFound
+	}
+	a.ID = r.nextAnalysisID
+	r.nextAnalysisID++
+	if a.CreatedAt == "" {
+		a.CreatedAt = "2026-12-21 11:30:00"
+	}
+	if a.Recommendations == nil {
+		a.Recommendations = []string{}
+	}
+	r.analyses = append(r.analyses, a)
+	return a, nil
+}
+
+func (r *stubRepo) LatestAnalysis(_ context.Context, defectID int) (*model.Analysis, error) {
+	r.called = true
+	if _, ok := r.defects[defectID]; !ok {
+		return nil, repository.ErrNotFound
+	}
+	for i := len(r.analyses) - 1; i >= 0; i-- {
+		if r.analyses[i].DefectID == defectID {
+			cp := r.analyses[i]
+			return &cp, nil
+		}
+	}
+	return nil, nil
+}
+
+type stubAnalyzer struct {
+	lastDefect      model.Defect
+	lastPhotoData   []byte
+	lastContentType string
+	calls           int
+	result          model.Analysis
+	err             error
+}
+
+var _ ai.Analyzer = (*stubAnalyzer)(nil)
+
+func (a *stubAnalyzer) Analyze(_ context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
+	a.calls++
+	a.lastDefect = defect
+	a.lastPhotoData = append([]byte(nil), photoData...)
+	a.lastContentType = contentType
+	if a.err != nil {
+		return model.Analysis{}, a.err
+	}
+	return a.result, nil
 }
 
 func strPtr(s string) *string { return &s }
@@ -765,5 +831,122 @@ func TestServiceNotesAndAutoStatusChangeAudit(t *testing.T) {
 	last := notes[2]
 	if last.Kind != "status_change" || !strings.Contains(last.Body, "Open") || !strings.Contains(last.Body, "In progress") {
 		t.Fatalf("unexpected status_change note: %+v", last)
+	}
+}
+
+func TestServiceAnalyzeDefectAndLatestAnalysis(t *testing.T) {
+	ctx := context.Background()
+	uploadsDir := filepath.Join(t.TempDir(), "uploads")
+	repo := newStubRepo()
+	analyzer := &stubAnalyzer{
+		result: model.Analysis{
+			Engine:            "local-cv",
+			CrackDetected:     true,
+			Severity:          "Moderate",
+			Confidence:        0.81,
+			CrackCoveragePct:  3.5,
+			Pattern:           "Linear / Structural",
+			SuggestedCategory: "Structural",
+			SuggestedPriority: "High",
+			SafetyFlag:        true,
+			SafetyNote:        "Inspect beam",
+			Summary:           "Detected crack",
+			Recommendations:   []string{"Measure width", "Install gauge", "Engage engineer"},
+		},
+	}
+	svc := NewWithDeps(repo, uploadsDir, analyzer)
+
+	// Invalid IDs <= 0 return ErrNotFound without hitting repo.
+	for _, badID := range []int{0, -1} {
+		repo.called = false
+		if _, err := svc.AnalyzeDefect(ctx, badID, 0); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("AnalyzeDefect(%d) err = %v, want ErrNotFound", badID, err)
+		}
+		if repo.called {
+			t.Fatalf("AnalyzeDefect(%d) should not hit repo", badID)
+		}
+		if _, err := svc.LatestAnalysis(ctx, badID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("LatestAnalysis(%d) err = %v, want ErrNotFound", badID, err)
+		}
+		if repo.called {
+			t.Fatalf("LatestAnalysis(%d) should not hit repo", badID)
+		}
+	}
+
+	// Missing defect returns ErrNotFound.
+	if _, err := svc.AnalyzeDefect(ctx, 999, 0); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("AnalyzeDefect(999) err = %v, want ErrNotFound", err)
+	}
+	if _, err := svc.LatestAnalysis(ctx, 999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LatestAnalysis(999) err = %v, want ErrNotFound", err)
+	}
+
+	id1, err := svc.Create(ctx, model.Defect{Title: "Beam crack", Location: "L2", Priority: "High", Category: "Structural"})
+	if err != nil {
+		t.Fatalf("Create 1: %v", err)
+	}
+	id2, err := svc.Create(ctx, model.Defect{Title: "Loose tile", Location: "Lobby", Priority: "Low", Category: "Finishing"})
+	if err != nil {
+		t.Fatalf("Create 2: %v", err)
+	}
+
+	// LatestAnalysis returns nil, nil before any analysis is saved.
+	none, err := svc.LatestAnalysis(ctx, int(id1))
+	if err != nil || none != nil {
+		t.Fatalf("LatestAnalysis before run = (%+v, %v), want (nil, nil)", none, err)
+	}
+
+	// Text-only when defect has no photos.
+	textRes, err := svc.AnalyzeDefect(ctx, int(id1), 0)
+	if err != nil {
+		t.Fatalf("AnalyzeDefect text-only: %v", err)
+	}
+	if textRes.DefectID != int(id1) || textRes.PhotoID != 0 || len(analyzer.lastPhotoData) != 0 || analyzer.lastContentType != "" {
+		t.Fatalf("unexpected text-only analysis: res=%+v dataLen=%d ct=%q", textRes, len(analyzer.lastPhotoData), analyzer.lastContentType)
+	}
+
+	// Upload two photos to defect 1 and one photo to defect 2.
+	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01}
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D}
+	p1, err := svc.AddPhoto(ctx, int(id1), "first.jpg", jpegBytes)
+	if err != nil {
+		t.Fatalf("AddPhoto p1: %v", err)
+	}
+	p2, err := svc.AddPhoto(ctx, int(id1), "second.png", pngBytes)
+	if err != nil {
+		t.Fatalf("AddPhoto p2: %v", err)
+	}
+	p3, err := svc.AddPhoto(ctx, int(id2), "other.jpg", jpegBytes)
+	if err != nil {
+		t.Fatalf("AddPhoto p3: %v", err)
+	}
+
+	// Auto latest photo (photoID == 0) picks p2.
+	autoRes, err := svc.AnalyzeDefect(ctx, int(id1), 0)
+	if err != nil {
+		t.Fatalf("AnalyzeDefect auto latest photo: %v", err)
+	}
+	if autoRes.PhotoID != p2.ID || !bytes.Equal(analyzer.lastPhotoData, pngBytes) || analyzer.lastContentType != "image/png" {
+		t.Fatalf("auto latest photo mismatch: res=%+v ct=%q", autoRes, analyzer.lastContentType)
+	}
+
+	// Explicit photoID picks p1.
+	explicitRes, err := svc.AnalyzeDefect(ctx, int(id1), p1.ID)
+	if err != nil {
+		t.Fatalf("AnalyzeDefect explicit photoID: %v", err)
+	}
+	if explicitRes.PhotoID != p1.ID || !bytes.Equal(analyzer.lastPhotoData, jpegBytes) || analyzer.lastContentType != "image/jpeg" {
+		t.Fatalf("explicit photo mismatch: res=%+v ct=%q", explicitRes, analyzer.lastContentType)
+	}
+
+	// LatestAnalysis returns the most recently saved analysis (explicitRes).
+	latest, err := svc.LatestAnalysis(ctx, int(id1))
+	if err != nil || latest == nil || latest.ID != explicitRes.ID || latest.PhotoID != p1.ID {
+		t.Fatalf("LatestAnalysis = (%+v, %v), want ID=%d PhotoID=%d", latest, err, explicitRes.ID, p1.ID)
+	}
+
+	// Cross-defect photoID returns ErrNotFound.
+	if _, err := svc.AnalyzeDefect(ctx, int(id1), p3.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("cross-defect AnalyzeDefect err = %v, want ErrNotFound", err)
 	}
 }

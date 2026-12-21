@@ -69,3 +69,23 @@ type Note struct {
 	Body      string `json:"body"`
 	CreatedAt string `json:"created_at"`
 }
+
+// Analysis represents an AI/CV crack detection and defect remediation analysis.
+type Analysis struct {
+	ID                int      `json:"id"`
+	DefectID          int      `json:"defect_id"`
+	PhotoID           int      `json:"photo_id"`
+	Engine            string   `json:"engine"`
+	CrackDetected     bool     `json:"crack_detected"`
+	Severity          string   `json:"severity"`
+	Confidence        float64  `json:"confidence"`
+	CrackCoveragePct  float64  `json:"crack_coverage_pct"`
+	Pattern           string   `json:"pattern"`
+	SuggestedCategory string   `json:"suggested_category"`
+	SuggestedPriority string   `json:"suggested_priority"`
+	SafetyFlag        bool     `json:"safety_flag"`
+	SafetyNote        string   `json:"safety_note"`
+	Summary           string   `json:"summary"`
+	Recommendations   []string `json:"recommendations"`
+	CreatedAt         string   `json:"created_at"`
+}

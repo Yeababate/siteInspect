@@ -25,8 +25,8 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
 	cols := testTableColumns(t, repo.db, "defects")
@@ -43,10 +43,14 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 		}
 	}
 
-	for _, table := range []string{"defect_photos", "defect_notes"} {
+	for _, table := range []string{"defect_photos", "defect_notes", "defect_analyses"} {
 		if !testTableExists(t, repo.db, table) {
 			t.Fatalf("missing table %q", table)
 		}
+	}
+	analysisIndexed := testIndexedColumns(t, repo.db, "defect_analyses")
+	if !analysisIndexed["defect_id"] {
+		t.Fatalf("missing index on defect_analyses(defect_id) (indexed: %v)", analysisIndexed)
 	}
 }
 
@@ -88,9 +92,9 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
+	if version != 3 {
 		repo.Close()
-		t.Fatalf("user_version = %d, want 2", version)
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
 	ctx := context.Background()
@@ -459,8 +463,8 @@ PRAGMA user_version = 1;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 2 {
-		t.Fatalf("user_version = %d, want 2", version)
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
 	}
 
 	d, err := repo.GetByID(context.Background(), 1)
@@ -727,5 +731,214 @@ func TestRepositoryPhotosNotesAndCascade(t *testing.T) {
 	}
 	if noteCount != 0 {
 		t.Fatalf("expected 0 notes after cascade delete, got %d", noteCount)
+	}
+}
+
+func TestOpenV2DatabaseMigrationToV3(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "v2_to_v3.db")
+	raw, err := sql.Open("sqlite3", path)
+	if err != nil {
+		t.Fatalf("open raw sqlite: %v", err)
+	}
+	v2Schema := `
+CREATE TABLE defects (
+    id INTEGER PRIMARY KEY,
+    title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160),
+    location TEXT NOT NULL CHECK (length(location) BETWEEN 1 AND 160),
+    description TEXT NOT NULL DEFAULT '',
+    priority TEXT NOT NULL DEFAULT 'Medium' CHECK (priority IN ('Low', 'Medium', 'High')),
+    status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'In progress', 'Resolved')),
+    category TEXT NOT NULL DEFAULT 'General',
+    assignee TEXT NOT NULL DEFAULT '',
+    due_date TEXT NOT NULL DEFAULT '',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TEXT NOT NULL DEFAULT ''
+);
+CREATE TABLE defect_photos (
+    id INTEGER PRIMARY KEY,
+    defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+    storage_name TEXT NOT NULL UNIQUE,
+    original_name TEXT NOT NULL,
+    content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+    size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 5242880),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE defect_notes (
+    id INTEGER PRIMARY KEY,
+    defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+    kind TEXT NOT NULL DEFAULT 'comment' CHECK (kind IN ('comment', 'status_change')),
+    author TEXT NOT NULL DEFAULT 'Inspector',
+    body TEXT NOT NULL CHECK (length(body) BETWEEN 1 AND 1000),
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+INSERT INTO defects (id, title, location, description, priority, status, category, assignee, due_date, created_at, updated_at) VALUES
+    (1, 'V2 beam crack', 'Tower B', 'Spotted on walkthrough', 'High', 'Open', 'Structural', 'Elena', '', '2026-06-01 08:00:00', '2026-06-01 08:00:00');
+PRAGMA user_version = 2;
+`
+	if _, err := raw.Exec(v2Schema); err != nil {
+		raw.Close()
+		t.Fatalf("seed v2 db: %v", err)
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatalf("close raw db: %v", err)
+	}
+
+	repo, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open v2 db: %v", err)
+	}
+	defer repo.Close()
+
+	var version int
+	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		t.Fatalf("read user_version: %v", err)
+	}
+	if version != 3 {
+		t.Fatalf("user_version = %d, want 3", version)
+	}
+
+	if !testTableExists(t, repo.db, "defect_analyses") {
+		t.Fatalf("missing defect_analyses table after v2->v3 migration")
+	}
+	cols := testTableColumns(t, repo.db, "defect_analyses")
+	for _, want := range []string{
+		"id", "defect_id", "photo_id", "engine", "crack_detected", "severity",
+		"confidence", "crack_coverage_pct", "pattern", "suggested_category",
+		"suggested_priority", "safety_flag", "safety_note", "summary",
+		"recommendations_json", "created_at",
+	} {
+		if !cols[want] {
+			t.Fatalf("missing column %q in defect_analyses (have %v)", want, cols)
+		}
+	}
+	indexed := testIndexedColumns(t, repo.db, "defect_analyses")
+	if !indexed["defect_id"] {
+		t.Fatalf("missing index on defect_analyses(defect_id) (indexed: %v)", indexed)
+	}
+
+	d, err := repo.GetByID(context.Background(), 1)
+	if err != nil {
+		t.Fatalf("GetByID(1): %v", err)
+	}
+	if d.Title != "V2 beam crack" || d.Category != "Structural" {
+		t.Fatalf("existing v2 defect altered by migration: %+v", d)
+	}
+}
+
+func TestRepositoryAnalysesSaveLatestAndCascade(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "analyses.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+	id1, err := repo.Create(ctx, model.Defect{Title: "Concrete crack", Location: "L1", Priority: "High", Category: "Structural"})
+	if err != nil {
+		t.Fatalf("create 1: %v", err)
+	}
+	id2, err := repo.Create(ctx, model.Defect{Title: "Minor scuff", Location: "L2", Priority: "Low", Category: "Finishing"})
+	if err != nil {
+		t.Fatalf("create 2: %v", err)
+	}
+
+	// Returns nil, nil when defect exists but has no analyses yet.
+	none, err := repo.LatestAnalysis(ctx, int(id1))
+	if err != nil || none != nil {
+		t.Fatalf("LatestAnalysis before save = (%+v, %v), want (nil, nil)", none, err)
+	}
+
+	// Returns ErrNotFound for missing defect.
+	if _, err := repo.LatestAnalysis(ctx, 9999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LatestAnalysis(9999) err = %v, want ErrNotFound", err)
+	}
+	if _, err := repo.SaveAnalysis(ctx, model.Analysis{
+		DefectID:          9999,
+		Engine:            "local-cv",
+		Severity:          "None",
+		SuggestedCategory: "General",
+		SuggestedPriority: "Low",
+		Recommendations:   []string{"Check site"},
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SaveAnalysis(9999) err = %v, want ErrNotFound", err)
+	}
+
+	// Save first analysis.
+	a1, err := repo.SaveAnalysis(ctx, model.Analysis{
+		DefectID:          int(id1),
+		PhotoID:           0,
+		Engine:            "local-cv",
+		CrackDetected:     false,
+		Severity:          "None",
+		Confidence:        0.62,
+		CrackCoveragePct:  0.1,
+		Pattern:           "Text-only",
+		SuggestedCategory: "Structural",
+		SuggestedPriority: "Medium",
+		SafetyFlag:        false,
+		SafetyNote:        "",
+		Summary:           "Initial text assessment.",
+		Recommendations:   []string{"Take photo", "Measure width", "Monitor"},
+	})
+	if err != nil {
+		t.Fatalf("SaveAnalysis 1: %v", err)
+	}
+	if a1.ID <= 0 || a1.DefectID != int(id1) || a1.CreatedAt == "" {
+		t.Fatalf("unexpected saved analysis 1: %+v", a1)
+	}
+
+	// Save second analysis and verify LatestAnalysis returns the newest one.
+	a2, err := repo.SaveAnalysis(ctx, model.Analysis{
+		DefectID:          int(id1),
+		PhotoID:           5,
+		Engine:            "local-cv",
+		CrackDetected:     true,
+		Severity:          "Severe",
+		Confidence:        0.88,
+		CrackCoveragePct:  6.4,
+		Pattern:           "Linear / Structural",
+		SuggestedCategory: "Structural",
+		SuggestedPriority: "High",
+		SafetyFlag:        true,
+		SafetyNote:        "Arrange structural engineer review.",
+		Summary:           "Severe linear crack detected.",
+		Recommendations:   []string{"Install tell-tale gauge", "Restrict load", "Engage structural engineer"},
+	})
+	if err != nil {
+		t.Fatalf("SaveAnalysis 2: %v", err)
+	}
+	if a2.ID <= a1.ID {
+		t.Fatalf("expected increasing analysis IDs: a1=%d a2=%d", a1.ID, a2.ID)
+	}
+
+	latest, err := repo.LatestAnalysis(ctx, int(id1))
+	if err != nil || latest == nil {
+		t.Fatalf("LatestAnalysis after 2 saves = (%+v, %v)", latest, err)
+	}
+	if latest.ID != a2.ID || latest.PhotoID != 5 || !latest.CrackDetected || latest.Severity != "Severe" ||
+		!latest.SafetyFlag || latest.SafetyNote != "Arrange structural engineer review." ||
+		len(latest.Recommendations) != 3 || latest.Recommendations[0] != "Install tell-tale gauge" {
+		t.Fatalf("unexpected latest analysis: %+v", latest)
+	}
+
+	// Defect 2 still has no analysis.
+	other, err := repo.LatestAnalysis(ctx, int(id2))
+	if err != nil || other != nil {
+		t.Fatalf("LatestAnalysis(id2) = (%+v, %v), want (nil, nil)", other, err)
+	}
+
+	// Deleting defect 1 cascades to defect_analyses.
+	if err := repo.Delete(ctx, int(id1)); err != nil {
+		t.Fatalf("Delete defect 1: %v", err)
+	}
+	var count int
+	if err := repo.db.QueryRow("SELECT COUNT(*) FROM defect_analyses WHERE defect_id = ?", id1).Scan(&count); err != nil {
+		t.Fatalf("count cascaded analyses: %v", err)
+	}
+	if count != 0 {
+		t.Fatalf("expected 0 analyses after cascade delete, got %d", count)
+	}
+	if _, err := repo.LatestAnalysis(ctx, int(id1)); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("LatestAnalysis after delete err = %v, want ErrNotFound", err)
 	}
 }

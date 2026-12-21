@@ -5,6 +5,9 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"image"
+	"image/color"
+	"image/png"
 	"io"
 	"mime/multipart"
 	"net/http"
@@ -832,4 +835,194 @@ func TestAPINotesAndAutoStatusChange(t *testing.T) {
 	if notesResp.Notes[0].Kind != "comment" || notesResp.Notes[1].Kind != "status_change" {
 		t.Fatalf("unexpected notes order/kinds: %+v", notesResp.Notes)
 	}
+}
+
+func makeTestPNG(t *testing.T, withCrack bool) []byte {
+	t.Helper()
+	const w, h = 160, 160
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	bg := color.RGBA{R: 205, G: 205, B: 205, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+	if withCrack {
+		crack := color.RGBA{R: 20, G: 20, B: 20, A: 255}
+		y := 48
+		for x := 10; x < 150; x++ {
+			switch x % 7 {
+			case 0, 1:
+				y++
+			case 3:
+				y--
+			case 5:
+				y++
+			}
+			if y < 10 {
+				y = 10
+			}
+			if y > h-12 {
+				y = h - 12
+			}
+			for dy := -1; dy <= 1; dy++ {
+				img.SetRGBA(x, y+dy, crack)
+			}
+			if x >= 60 && x <= 125 {
+				by := y - (x-60)/2
+				if by >= 8 && by < h-8 {
+					img.SetRGBA(x, by, crack)
+					img.SetRGBA(x, by+1, crack)
+				}
+			}
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode test png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestAPIAnalyzeDefectAndGetAnalysis(t *testing.T) {
+	t.Run("text-only, synthetic crack PNG, explicit photo_id, and persistence", func(t *testing.T) {
+		env := newAPIEnv(t)
+		ctx := context.Background()
+
+		if _, err := env.repo.Create(ctx, model.Defect{
+			Title:       "Concrete beam crack",
+			Location:    "Level 02, column B4",
+			Description: "Visible dark fissure across slab edge",
+			Priority:    "Medium",
+			Category:    "General",
+		}); err != nil {
+			t.Fatalf("seed 1: %v", err)
+		}
+
+		// GET /api/defects/1/analysis before running -> {"analysis": null}.
+		beforeRR := env.doJSON(http.MethodGet, "/api/defects/1/analysis", "")
+		if beforeRR.Code != http.StatusOK {
+			t.Fatalf("GET analysis before run: %d %s", beforeRR.Code, beforeRR.Body.String())
+		}
+		assertJSONContentType(t, beforeRR)
+		var getResp struct {
+			Analysis *model.Analysis `json:"analysis"`
+		}
+		if err := json.Unmarshal(beforeRR.Body.Bytes(), &getResp); err != nil {
+			t.Fatalf("unmarshal before analysis: %v", err)
+		}
+		if getResp.Analysis != nil {
+			t.Fatalf("expected nil analysis before run, got %+v", getResp.Analysis)
+		}
+
+		// POST {} with no photos runs text-only analysis and persists it.
+		textRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{}`)
+		if textRR.Code != http.StatusOK {
+			t.Fatalf("POST text-only analyze: %d %s", textRR.Code, textRR.Body.String())
+		}
+		assertJSONContentType(t, textRR)
+		var analyzeResp struct {
+			Analysis model.Analysis `json:"analysis"`
+		}
+		if err := json.Unmarshal(textRR.Body.Bytes(), &analyzeResp); err != nil {
+			t.Fatalf("unmarshal text-only analyze: %v", err)
+		}
+		if analyzeResp.Analysis.DefectID != 1 || analyzeResp.Analysis.PhotoID != 0 || analyzeResp.Analysis.Engine != "local-cv" || len(analyzeResp.Analysis.Recommendations) < 3 {
+			t.Fatalf("unexpected text-only analysis: %+v", analyzeResp.Analysis)
+		}
+
+		// Upload smooth gray PNG (photo 1) and synthetic crack PNG (photo 2).
+		smoothPNG := makeTestPNG(t, false)
+		crackPNG := makeTestPNG(t, true)
+		if up1 := env.doMultipart(t, "/api/defects/1/photos", "photo", "smooth.png", smoothPNG); up1.Code != http.StatusCreated {
+			t.Fatalf("upload smooth png: %d %s", up1.Code, up1.Body.String())
+		}
+		if up2 := env.doMultipart(t, "/api/defects/1/photos", "photo", "crack.png", crackPNG); up2.Code != http.StatusCreated {
+			t.Fatalf("upload crack png: %d %s", up2.Code, up2.Body.String())
+		}
+
+		// POST {} auto-selects latest photo (photo 2, cracked PNG) -> crack_detected: true.
+		crackRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{}`)
+		if crackRR.Code != http.StatusOK {
+			t.Fatalf("POST crack analyze: %d %s", crackRR.Code, crackRR.Body.String())
+		}
+		if err := json.Unmarshal(crackRR.Body.Bytes(), &analyzeResp); err != nil {
+			t.Fatalf("unmarshal crack analyze: %v", err)
+		}
+		if analyzeResp.Analysis.PhotoID != 2 || !analyzeResp.Analysis.CrackDetected || analyzeResp.Analysis.Severity == "None" || analyzeResp.Analysis.Confidence <= 0 {
+			t.Fatalf("expected crack detected on photo 2, got %+v", analyzeResp.Analysis)
+		}
+
+		// GET /api/defects/1/analysis returns the persisted crack analysis.
+		afterRR := env.doJSON(http.MethodGet, "/api/defects/1/analysis", "")
+		if afterRR.Code != http.StatusOK {
+			t.Fatalf("GET analysis after crack run: %d %s", afterRR.Code, afterRR.Body.String())
+		}
+		if err := json.Unmarshal(afterRR.Body.Bytes(), &getResp); err != nil {
+			t.Fatalf("unmarshal persisted analysis: %v", err)
+		}
+		if getResp.Analysis == nil || getResp.Analysis.ID != analyzeResp.Analysis.ID || !getResp.Analysis.CrackDetected || getResp.Analysis.PhotoID != 2 {
+			t.Fatalf("persisted analysis mismatch: %+v", getResp.Analysis)
+		}
+
+		// POST explicit photo_id: 1 (smooth PNG) -> crack_detected: false.
+		explicitRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":1}`)
+		if explicitRR.Code != http.StatusOK {
+			t.Fatalf("POST explicit photo_id analyze: %d %s", explicitRR.Code, explicitRR.Body.String())
+		}
+		if err := json.Unmarshal(explicitRR.Body.Bytes(), &analyzeResp); err != nil {
+			t.Fatalf("unmarshal explicit analyze: %v", err)
+		}
+		if analyzeResp.Analysis.PhotoID != 1 || analyzeResp.Analysis.CrackDetected || analyzeResp.Analysis.Severity != "None" {
+			t.Fatalf("expected no crack on smooth photo 1, got %+v", analyzeResp.Analysis)
+		}
+	})
+
+	t.Run("error handling and CSRF protection", func(t *testing.T) {
+		env := newAPIEnv(t)
+		ctx := context.Background()
+
+		if _, err := env.repo.Create(ctx, model.Defect{Title: "Defect 1", Location: "L1", Priority: "High"}); err != nil {
+			t.Fatalf("seed 1: %v", err)
+		}
+		if _, err := env.repo.Create(ctx, model.Defect{Title: "Defect 2", Location: "L2", Priority: "Low"}); err != nil {
+			t.Fatalf("seed 2: %v", err)
+		}
+		if up := env.doMultipart(t, "/api/defects/2/photos", "photo", "other.png", makeTestPNG(t, false)); up.Code != http.StatusCreated {
+			t.Fatalf("upload photo for defect 2: %d %s", up.Code, up.Body.String())
+		}
+
+		// Missing CSRF token -> 403 forbidden.
+		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/defects/1/analyze", strings.NewReader(`{}`))
+		req.Header.Set("Origin", "http://example.com")
+		req.Header.Set("Content-Type", "application/json")
+		req.AddCookie(env.cookie)
+		csrfRR := httptest.NewRecorder()
+		env.handler.ServeHTTP(csrfRR, req)
+		assertAPIError(t, csrfRR, http.StatusForbidden, "forbidden")
+
+		// Bad JSON, unknown field, trailing JSON, negative photo_id -> 400 bad_request.
+		for _, body := range []string{
+			`{"unknown":1}`,
+			`{"photo_id":-1}`,
+			`{malformed`,
+			`{}{}`,
+		} {
+			assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", body), http.StatusBadRequest, "bad_request")
+		}
+
+		// Invalid defect IDs -> 400 bad_request.
+		for _, path := range []string{"/api/defects/abc/analyze", "/api/defects/0/analyze", "/api/defects/-2/analyze"} {
+			assertAPIError(t, env.doJSON(http.MethodPost, path, `{}`), http.StatusBadRequest, "bad_request")
+		}
+		for _, path := range []string{"/api/defects/abc/analysis", "/api/defects/0/analysis"} {
+			assertAPIError(t, env.doJSON(http.MethodGet, path, ""), http.StatusBadRequest, "bad_request")
+		}
+
+		// Missing defect or missing/cross-defect photo -> 404 not_found.
+		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/999/analyze", `{}`), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/999/analysis", ""), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":999}`), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":1}`), http.StatusNotFound, "not_found")
+	})
 }

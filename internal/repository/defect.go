@@ -3,6 +3,7 @@ package repository
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -34,6 +35,9 @@ type DefectRepository interface {
 
 	ListNotes(ctx context.Context, defectID int) ([]model.Note, error)
 	CreateNote(ctx context.Context, n model.Note) (model.Note, error)
+
+	SaveAnalysis(ctx context.Context, a model.Analysis) (model.Analysis, error)
+	LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error)
 }
 
 type SQLite struct{ db *sql.DB }
@@ -177,6 +181,43 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 		if _, err := tx.Exec("PRAGMA user_version = 2"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 3 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS defect_analyses (
+			id INTEGER PRIMARY KEY,
+			defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+			photo_id INTEGER NOT NULL DEFAULT 0,
+			engine TEXT NOT NULL,
+			crack_detected INTEGER NOT NULL DEFAULT 0,
+			severity TEXT NOT NULL,
+			confidence REAL NOT NULL DEFAULT 0,
+			crack_coverage_pct REAL NOT NULL DEFAULT 0,
+			pattern TEXT NOT NULL DEFAULT '',
+			suggested_category TEXT NOT NULL DEFAULT 'General',
+			suggested_priority TEXT NOT NULL DEFAULT 'Medium',
+			safety_flag INTEGER NOT NULL DEFAULT 0,
+			safety_note TEXT NOT NULL DEFAULT '',
+			summary TEXT NOT NULL DEFAULT '',
+			recommendations_json TEXT NOT NULL DEFAULT '[]',
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defect_analyses_defect_id ON defect_analyses(defect_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 3"); err != nil {
 			return err
 		}
 		if err := tx.Commit(); err != nil {
@@ -595,4 +636,130 @@ func (s *SQLite) CreateNote(ctx context.Context, n model.Note) (model.Note, erro
 		&created.CreatedAt,
 	)
 	return created, err
+}
+
+func (s *SQLite) SaveAnalysis(ctx context.Context, a model.Analysis) (model.Analysis, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM defects WHERE id = ?", a.DefectID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return model.Analysis{}, ErrNotFound
+	}
+	if err != nil {
+		return model.Analysis{}, err
+	}
+
+	recs := a.Recommendations
+	if recs == nil {
+		recs = make([]string, 0)
+	}
+	recsJSON, err := json.Marshal(recs)
+	if err != nil {
+		return model.Analysis{}, fmt.Errorf("encode recommendations: %w", err)
+	}
+	crackDetected := 0
+	if a.CrackDetected {
+		crackDetected = 1
+	}
+	safetyFlag := 0
+	if a.SafetyFlag {
+		safetyFlag = 1
+	}
+
+	result, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO defect_analyses (
+			defect_id, photo_id, engine, crack_detected, severity, confidence,
+			crack_coverage_pct, pattern, suggested_category, suggested_priority,
+			safety_flag, safety_note, summary, recommendations_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		a.DefectID, a.PhotoID, a.Engine, crackDetected, a.Severity, a.Confidence,
+		a.CrackCoveragePct, a.Pattern, a.SuggestedCategory, a.SuggestedPriority,
+		safetyFlag, a.SafetyNote, a.Summary, string(recsJSON),
+	)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, defect_id, photo_id, engine, crack_detected, severity, confidence,
+			crack_coverage_pct, pattern, suggested_category, suggested_priority,
+			safety_flag, safety_note, summary, recommendations_json, created_at
+		 FROM defect_analyses WHERE id = ?`,
+		id,
+	)
+	return scanAnalysis(row)
+}
+
+func (s *SQLite) LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error) {
+	var exists int
+	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM defects WHERE id = ?", defectID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+
+	row := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, defect_id, photo_id, engine, crack_detected, severity, confidence,
+			crack_coverage_pct, pattern, suggested_category, suggested_priority,
+			safety_flag, safety_note, summary, recommendations_json, created_at
+		 FROM defect_analyses WHERE defect_id = ? ORDER BY id DESC LIMIT 1`,
+		defectID,
+	)
+	analysis, err := scanAnalysis(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &analysis, nil
+}
+
+func scanAnalysis(row *sql.Row) (model.Analysis, error) {
+	var (
+		a             model.Analysis
+		crackDetected int
+		safetyFlag    int
+		recsJSON      string
+	)
+	if err := row.Scan(
+		&a.ID,
+		&a.DefectID,
+		&a.PhotoID,
+		&a.Engine,
+		&crackDetected,
+		&a.Severity,
+		&a.Confidence,
+		&a.CrackCoveragePct,
+		&a.Pattern,
+		&a.SuggestedCategory,
+		&a.SuggestedPriority,
+		&safetyFlag,
+		&a.SafetyNote,
+		&a.Summary,
+		&recsJSON,
+		&a.CreatedAt,
+	); err != nil {
+		return model.Analysis{}, err
+	}
+	a.CrackDetected = crackDetected != 0
+	a.SafetyFlag = safetyFlag != 0
+	var recs []string
+	if recsJSON != "" {
+		if err := json.Unmarshal([]byte(recsJSON), &recs); err != nil {
+			return model.Analysis{}, fmt.Errorf("decode recommendations: %w", err)
+		}
+	}
+	if recs == nil {
+		recs = make([]string, 0)
+	}
+	a.Recommendations = recs
+	return a, nil
 }

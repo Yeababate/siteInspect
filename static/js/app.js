@@ -233,6 +233,26 @@
   const noteBody = document.getElementById('note-body');
   const noteSubmit = document.getElementById('note-submit');
 
+  const aiEngineBadge = document.getElementById('ai-engine-badge');
+  const aiError = document.getElementById('ai-error');
+  const aiPhotoSelect = document.getElementById('ai-photo-select');
+  const aiAnalyzeBtn = document.getElementById('ai-analyze-btn');
+  const aiEmpty = document.getElementById('ai-empty');
+  const aiResults = document.getElementById('ai-results');
+  const aiCrackBadge = document.getElementById('ai-crack-badge');
+  const aiSeverityBadge = document.getElementById('ai-severity-badge');
+  const aiPattern = document.getElementById('ai-pattern');
+  const aiCoverage = document.getElementById('ai-coverage');
+  const aiConfidenceBar = document.getElementById('ai-confidence-bar');
+  const aiConfidenceLabel = document.getElementById('ai-confidence-label');
+  const aiSafetyAlert = document.getElementById('ai-safety-alert');
+  const aiSummary = document.getElementById('ai-summary');
+  const aiSuggestedCategory = document.getElementById('ai-suggested-category');
+  const aiSuggestedPriority = document.getElementById('ai-suggested-priority');
+  const aiApplyBtn = document.getElementById('ai-apply-btn');
+  const aiRecommendations = document.getElementById('ai-recommendations');
+  const aiSaveNoteBtn = document.getElementById('ai-save-note-btn');
+
   const deleteDialog = document.getElementById('delete-dialog');
   const deleteTarget = document.getElementById('delete-target');
   const deleteError = document.getElementById('delete-error');
@@ -243,6 +263,8 @@
   const defectsById = new Map();
   let reportPhotoQueue = [];
   let reportPhotoSeq = 0;
+  let currentPhotos = [];
+  let currentAnalysis = null;
   let bannerTimer = null;
   let searchTimer = null;
   let activeController = null;
@@ -1317,8 +1339,10 @@
   }
 
   function renderPhotos(defectId, photos) {
-    if (!photosGallery) return;
     const list = Array.isArray(photos) ? photos : [];
+    currentPhotos = list.slice();
+    populateAiPhotoSelect(currentPhotos);
+    if (!photosGallery) return;
     if (photosCount) {
       photosCount.textContent = String(list.length);
     }
@@ -1391,6 +1415,8 @@
             const empty = photosGallery.querySelector('.modal-empty');
             if (empty) empty.remove();
             photosGallery.appendChild(createPhotoCard(id, data.photo));
+            currentPhotos.push(data.photo);
+            populateAiPhotoSelect(currentPhotos);
             const total = photosGallery.querySelectorAll('.photo-card').length;
             if (photosCount) photosCount.textContent = String(total);
             syncDefectPhotoCount(id, total);
@@ -1440,6 +1466,8 @@
       if (card) {
         card.remove();
       }
+      currentPhotos = currentPhotos.filter((p) => Number(p.id) !== Number(photoId));
+      populateAiPhotoSelect(currentPhotos);
       const remaining = photosGallery
         ? photosGallery.querySelectorAll('.photo-card').length
         : 0;
@@ -1550,10 +1578,188 @@
     notesTimeline.replaceChildren(fragment);
   }
 
+  // ---------------------------------------------------------------------------
+  // AI Crack Detection & Defect Suggestions
+  // ---------------------------------------------------------------------------
+  function populateAiPhotoSelect(photos) {
+    if (!aiPhotoSelect) return;
+    const prevValue = aiPhotoSelect.value || '0';
+    const list = Array.isArray(photos) ? photos : [];
+    const fragment = document.createDocumentFragment();
+
+    const autoOpt = document.createElement('option');
+    autoOpt.value = '0';
+    autoOpt.textContent = 'Auto (latest photo or text)';
+    fragment.appendChild(autoOpt);
+
+    let hasPrev = prevValue === '0';
+    for (const photo of list) {
+      const opt = document.createElement('option');
+      const val = String(photo.id);
+      opt.value = val;
+      opt.textContent = photo.filename || 'Photo #' + photo.id;
+      if (val === prevValue) {
+        hasPrev = true;
+      }
+      fragment.appendChild(opt);
+    }
+
+    aiPhotoSelect.replaceChildren(fragment);
+    aiPhotoSelect.value = hasPrev ? prevValue : '0';
+  }
+
+  function renderAnalysis(analysis) {
+    currentAnalysis = analysis || null;
+    if (!analysis) {
+      if (aiResults) aiResults.hidden = true;
+      if (aiEmpty) aiEmpty.hidden = false;
+      if (aiEngineBadge) {
+        aiEngineBadge.hidden = true;
+        aiEngineBadge.textContent = '';
+        delete aiEngineBadge.dataset.engine;
+      }
+      if (aiSafetyAlert) {
+        aiSafetyAlert.hidden = true;
+        aiSafetyAlert.textContent = '';
+      }
+      if (aiRecommendations) {
+        aiRecommendations.replaceChildren();
+      }
+      return;
+    }
+
+    if (aiEmpty) aiEmpty.hidden = true;
+    if (aiResults) aiResults.hidden = false;
+
+    if (aiEngineBadge) {
+      const engine = analysis.engine || 'local-cv';
+      aiEngineBadge.dataset.engine = engine;
+      aiEngineBadge.textContent = engine === 'gemini-vision' ? 'Gemini Vision' : 'Local CV';
+      aiEngineBadge.hidden = false;
+    }
+
+    if (aiCrackBadge) {
+      const detected = Boolean(analysis.crack_detected);
+      aiCrackBadge.dataset.detected = detected ? 'true' : 'false';
+      aiCrackBadge.textContent = detected ? 'Crack Detected' : 'No Crack Detected';
+    }
+
+    if (aiSeverityBadge) {
+      const severity = analysis.severity || 'None';
+      aiSeverityBadge.dataset.severity = severity;
+      aiSeverityBadge.textContent = 'Severity: ' + severity;
+    }
+
+    if (aiPattern) {
+      aiPattern.textContent = analysis.pattern || 'None detected';
+    }
+
+    if (aiCoverage) {
+      const cov = Number(analysis.crack_coverage_pct || 0);
+      aiCoverage.textContent = cov.toFixed(1) + '%';
+    }
+
+    const confPct = Math.min(100, Math.max(0, Math.round(Number(analysis.confidence || 0) * 100)));
+    if (aiConfidenceBar) {
+      aiConfidenceBar.value = confPct;
+    }
+    if (aiConfidenceLabel) {
+      aiConfidenceLabel.textContent = confPct + '%';
+    }
+
+    if (aiSafetyAlert) {
+      if (analysis.safety_flag) {
+        aiSafetyAlert.textContent =
+          analysis.safety_note || 'Potential safety hazard detected; arrange qualified inspection.';
+        aiSafetyAlert.hidden = false;
+      } else {
+        aiSafetyAlert.textContent = '';
+        aiSafetyAlert.hidden = true;
+      }
+    }
+
+    if (aiSummary) {
+      aiSummary.textContent = analysis.summary || '';
+    }
+
+    if (aiSuggestedCategory) {
+      const cat = analysis.suggested_category || 'General';
+      aiSuggestedCategory.textContent = cat;
+      aiSuggestedCategory.dataset.category = cat;
+    }
+
+    if (aiSuggestedPriority) {
+      const prio = analysis.suggested_priority || 'Medium';
+      aiSuggestedPriority.textContent = prio;
+      aiSuggestedPriority.dataset.priority = prio;
+    }
+
+    if (aiRecommendations) {
+      const recs = Array.isArray(analysis.recommendations) ? analysis.recommendations : [];
+      const fragment = document.createDocumentFragment();
+      if (recs.length === 0) {
+        const li = document.createElement('li');
+        li.textContent = 'No specific remediation steps recommended.';
+        fragment.appendChild(li);
+      } else {
+        for (const rec of recs) {
+          const li = document.createElement('li');
+          li.textContent = String(rec);
+          fragment.appendChild(li);
+        }
+      }
+      aiRecommendations.replaceChildren(fragment);
+    }
+  }
+
+  function formatAnalysisNote(analysis) {
+    const confPct = Math.min(100, Math.max(0, Math.round(Number(analysis.confidence || 0) * 100)));
+    const cov = Number(analysis.crack_coverage_pct || 0).toFixed(1);
+    const engineLabel = analysis.engine === 'gemini-vision' ? 'Gemini Vision' : 'Local CV';
+    const lines = [
+      'AI Crack Analysis (' + engineLabel + ')',
+      'Status: ' +
+        (analysis.crack_detected ? 'Crack detected' : 'No crack detected') +
+        ' | Severity: ' +
+        (analysis.severity || 'None') +
+        ' | Confidence: ' +
+        confPct +
+        '% | Coverage: ' +
+        cov +
+        '%',
+    ];
+    if (analysis.pattern) {
+      lines.push('Pattern: ' + analysis.pattern);
+    }
+    lines.push(
+      'Suggested: ' +
+        (analysis.suggested_category || 'General') +
+        ' / ' +
+        (analysis.suggested_priority || 'Medium') +
+        ' priority'
+    );
+    if (analysis.safety_flag && analysis.safety_note) {
+      lines.push('Safety alert: ' + analysis.safety_note);
+    }
+    if (analysis.summary) {
+      lines.push('Summary: ' + analysis.summary);
+    }
+    const recs = Array.isArray(analysis.recommendations) ? analysis.recommendations : [];
+    if (recs.length > 0) {
+      lines.push('Recommendations:');
+      for (const rec of recs) {
+        lines.push('- ' + String(rec));
+      }
+    }
+    const full = lines.join('\n');
+    return full.length > 995 ? full.slice(0, 992) + '...' : full;
+  }
+
   async function loadModalDetails(defectId) {
     const seq = ++modalLoadSeq;
     showInlineError(photosError, '');
     showInlineError(notesError, '');
+    showInlineError(aiError, '');
 
     if (photosGallery) {
       const loading = document.createElement('p');
@@ -1568,9 +1774,10 @@
       notesTimeline.replaceChildren(loading);
     }
 
-    const [photosResult, notesResult] = await Promise.allSettled([
+    const [photosResult, notesResult, analysisResult] = await Promise.allSettled([
       apiFetch('/api/defects/' + defectId + '/photos'),
       apiFetch('/api/defects/' + defectId + '/notes'),
+      apiFetch('/api/defects/' + defectId + '/analysis'),
     ]);
 
     if (seq !== modalLoadSeq || editingId !== defectId) return;
@@ -1595,6 +1802,18 @@
       showInlineError(
         notesError,
         (notesResult.reason && notesResult.reason.message) || 'Unable to load activity log.'
+      );
+    }
+
+    if (analysisResult.status === 'fulfilled') {
+      const analysis = analysisResult.value ? analysisResult.value.analysis : null;
+      renderAnalysis(analysis);
+    } else {
+      renderAnalysis(null);
+      showInlineError(
+        aiError,
+        (analysisResult.reason && analysisResult.reason.message) ||
+          'Unable to load saved AI analysis.'
       );
     }
   }
@@ -1626,6 +1845,10 @@
     showInlineError(editError, '');
     showInlineError(photosError, '');
     showInlineError(notesError, '');
+    showInlineError(aiError, '');
+    currentPhotos = [];
+    populateAiPhotoSelect([]);
+    renderAnalysis(null);
 
     if (!editDialog.open) {
       editDialog.showModal();
@@ -1640,6 +1863,8 @@
 
   function closeEditDialog() {
     editingId = null;
+    currentPhotos = [];
+    currentAnalysis = null;
     modalLoadSeq++;
     if (editDialog && editDialog.open) {
       editDialog.close();
@@ -1878,6 +2103,120 @@
     photoUploadForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       await uploadPhotoFiles(photoInput && photoInput.files);
+    });
+  }
+
+  if (aiAnalyzeBtn) {
+    aiAnalyzeBtn.addEventListener('click', async () => {
+      if (editingId === null) return;
+      showInlineError(aiError, '');
+
+      const id = editingId;
+      const selectedPhotoId = aiPhotoSelect ? Number(aiPhotoSelect.value || 0) : 0;
+      const payload = selectedPhotoId > 0 ? { photo_id: selectedPhotoId } : {};
+
+      aiAnalyzeBtn.disabled = true;
+      aiAnalyzeBtn.textContent = 'Analyzing…';
+
+      try {
+        const data = await apiFetch('/api/defects/' + id + '/analyze', {
+          method: 'POST',
+          body: payload,
+        });
+        if (editingId !== id) return;
+        if (data && data.analysis) {
+          renderAnalysis(data.analysis);
+        }
+        showToast('AI crack analysis complete.', 'success');
+      } catch (err) {
+        if (editingId !== id) return;
+        const msg = (err && err.message) || 'Unable to run AI analysis.';
+        showInlineError(aiError, msg);
+        showToast(msg, 'error');
+      } finally {
+        aiAnalyzeBtn.disabled = false;
+        aiAnalyzeBtn.textContent = 'Analyze for Cracks & Suggestions';
+      }
+    });
+  }
+
+  if (aiApplyBtn) {
+    aiApplyBtn.addEventListener('click', async () => {
+      if (editingId === null || !currentAnalysis) return;
+      showInlineError(aiError, '');
+
+      const id = editingId;
+      const category = currentAnalysis.suggested_category || 'General';
+      const priority = currentAnalysis.suggested_priority || 'Medium';
+
+      aiApplyBtn.disabled = true;
+      try {
+        const data = await apiFetch('/api/defects/' + id, {
+          method: 'PATCH',
+          body: { category, priority },
+        });
+        if (editingId !== id) return;
+        if (data && data.defect) {
+          if (editCategory) editCategory.value = data.defect.category || 'General';
+          if (editPriority) editPriority.value = data.defect.priority || 'Medium';
+          replaceDefectRow(data.defect);
+        }
+        if (data && data.summary) {
+          renderSummary(data.summary);
+        }
+        showToast('Applied AI suggestions (' + category + ' · ' + priority + ').', 'success');
+
+        const categoryFilteredOut =
+          filterCategory && filterCategory.value && filterCategory.value !== category;
+        const priorityFilteredOut =
+          filterPriority && filterPriority.value && filterPriority.value !== priority;
+        if (categoryFilteredOut || priorityFilteredOut) {
+          loadDefects();
+        }
+      } catch (err) {
+        if (editingId !== id) return;
+        const msg = (err && err.message) || 'Unable to apply AI suggestions.';
+        showInlineError(aiError, msg);
+        showToast(msg, 'error');
+      } finally {
+        aiApplyBtn.disabled = false;
+      }
+    });
+  }
+
+  if (aiSaveNoteBtn) {
+    aiSaveNoteBtn.addEventListener('click', async () => {
+      if (editingId === null || !currentAnalysis) return;
+      showInlineError(aiError, '');
+      showInlineError(notesError, '');
+
+      const id = editingId;
+      const bodyText = formatAnalysisNote(currentAnalysis);
+
+      aiSaveNoteBtn.disabled = true;
+      try {
+        const data = await apiFetch('/api/defects/' + id + '/notes', {
+          method: 'POST',
+          body: {
+            author: 'AI Inspector',
+            body: bodyText,
+          },
+        });
+        if (editingId !== id) return;
+        if (data && data.note && notesTimeline) {
+          const empty = notesTimeline.querySelector('.modal-empty');
+          if (empty) empty.remove();
+          notesTimeline.appendChild(createNoteItem(data.note));
+        }
+        showToast('AI report saved to activity log.', 'success');
+      } catch (err) {
+        if (editingId !== id) return;
+        const msg = (err && err.message) || 'Unable to save AI report to notes.';
+        showInlineError(aiError, msg);
+        showToast(msg, 'error');
+      } finally {
+        aiSaveNoteBtn.disabled = false;
+      }
     });
   }
 

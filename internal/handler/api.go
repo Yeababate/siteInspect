@@ -38,6 +38,8 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/defects/{id}/photos/{photoId}", a.deletePhoto)
 	mux.HandleFunc("GET /api/defects/{id}/notes", a.listNotes)
 	mux.HandleFunc("POST /api/defects/{id}/notes", a.createNote)
+	mux.HandleFunc("POST /api/defects/{id}/analyze", a.analyzeDefect)
+	mux.HandleFunc("GET /api/defects/{id}/analysis", a.getAnalysis)
 	mux.HandleFunc("GET /api/summary", a.summary)
 }
 
@@ -54,6 +56,10 @@ type createDefectRequest struct {
 type createNoteRequest struct {
 	Author string `json:"author"`
 	Body   string `json:"body"`
+}
+
+type analyzeDefectRequest struct {
+	PhotoID int `json:"photo_id"`
 }
 
 func parseFilter(r *http.Request) (model.DefectFilter, error) {
@@ -520,6 +526,65 @@ func (a *API) createNote(w http.ResponseWriter, r *http.Request) {
 	slog.Info("note created", "defect_id", id, "note_id", note.ID)
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"note": note,
+	})
+}
+
+func (a *API) analyzeDefect(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
+		return
+	}
+	var req analyzeDefectRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	if req.PhotoID < 0 {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "photo_id must be a non-negative integer")
+		return
+	}
+	analysis, err := a.defects.AnalyzeDefect(r.Context(), id, req.PhotoID)
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Defect or photo not found")
+		return
+	}
+	if errors.Is(err, service.ErrValidation) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid analysis parameters")
+		return
+	}
+	if err != nil {
+		slog.Error("analyze defect failed", "defect_id", id, "photo_id", req.PhotoID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to analyze defect")
+		return
+	}
+	if analysis.Recommendations == nil {
+		analysis.Recommendations = make([]string, 0)
+	}
+	slog.Info("defect analyzed", "defect_id", id, "photo_id", analysis.PhotoID, "engine", analysis.Engine, "crack_detected", analysis.CrackDetected)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"analysis": analysis,
+	})
+}
+
+func (a *API) getAnalysis(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
+		return
+	}
+	analysis, err := a.defects.LatestAnalysis(r.Context(), id)
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Defect not found")
+		return
+	}
+	if err != nil {
+		slog.Error("get analysis failed", "defect_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load analysis")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"analysis": analysis,
 	})
 }
 
