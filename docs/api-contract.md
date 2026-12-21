@@ -282,3 +282,102 @@ Extend `DefectFilter`:
 - **CSV export**: Uses `ListFiltered` (200-row cap consistent with register) and Go `encoding/csv` (RFC 4180 quoting) after prefixing any cell starting with `=`, `+`, `-`, `@`, `\t`, or `\r` with `'`.
 - **`PATCH` rules**: `{"category": ""}` returns `422 validation_error` (default `"General"` is create-only). `{"due_date": ""}` and `{"assignee": ""}` clear those fields. Automatic `status_change` note is written *only* when `status` actually changes from its previous value.
 - **Overdue boundary**: `due_date != ""` and `due_date < UTC today (YYYY-MM-DD)` and `status != "Resolved"` (today is not overdue; strict calendar dates via `time.Parse("2006-01-02", v)`).
+
+
+---
+
+## 7. V3 AI Crack Detection & Defect Suggestions Contract (`feat/ai-crack-detection`)
+
+### 7.1 `Analysis` Model (`internal/model/defect.go`)
+```json
+{
+  "id": 1,
+  "defect_id": 4,
+  "photo_id": 2,
+  "engine": "local-cv",
+  "crack_detected": true,
+  "severity": "Moderate",
+  "confidence": 0.78,
+  "crack_coverage_pct": 4.2,
+  "pattern": "Linear / Structural",
+  "suggested_category": "Structural",
+  "suggested_priority": "High",
+  "safety_flag": true,
+  "safety_note": "Potential structural cracking detected; arrange structural engineer inspection.",
+  "summary": "Detected linear dark-ridge cracking across concrete surface; recommend gauge monitoring and epoxy assessment.",
+  "recommendations": [
+    "Measure crack width with a crack comparator card and record baseline.",
+    "Install tell-tale crack monitors to check for active movement.",
+    "Schedule structural engineer review before patching."
+  ],
+  "created_at": "2026-12-21 11:30:00"
+}
+```
+Go struct `model.Analysis`:
+- `ID int` (`json:"id"`)
+- `DefectID int` (`json:"defect_id"`)
+- `PhotoID int` (`json:"photo_id"`) — `0` when text-only (no photo attached)
+- `Engine string` (`json:"engine"`) — `"local-cv"` or `"gemini-vision"`
+- `CrackDetected bool` (`json:"crack_detected"`)
+- `Severity string` (`json:"severity"`) — `"None"`, `"Hairline"`, `"Moderate"`, `"Severe"`
+- `Confidence float64` (`json:"confidence"`) — `0.0` to `1.0`
+- `CrackCoveragePct float64` (`json:"crack_coverage_pct"`) — `0.0` to `100.0`
+- `Pattern string` (`json:"pattern"`)
+- `SuggestedCategory string` (`json:"suggested_category"`) — valid Category enum
+- `SuggestedPriority string` (`json:"suggested_priority"`) — `"Low"`, `"Medium"`, `"High"`
+- `SafetyFlag bool` (`json:"safety_flag"`)
+- `SafetyNote string` (`json:"safety_note"`)
+- `Summary string` (`json:"summary"`)
+- `Recommendations []string` (`json:"recommendations"`) — never `null`, always non-nil slice
+- `CreatedAt string` (`json:"created_at"`)
+
+### 7.2 Database Migration v2 -> v3 (`internal/repository/defect.go`)
+`PRAGMA user_version` v2 -> v3 (idempotent):
+```sql
+CREATE TABLE IF NOT EXISTS defect_analyses (
+    id INTEGER PRIMARY KEY,
+    defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+    photo_id INTEGER NOT NULL DEFAULT 0,
+    engine TEXT NOT NULL,
+    crack_detected INTEGER NOT NULL DEFAULT 0,
+    severity TEXT NOT NULL,
+    confidence REAL NOT NULL DEFAULT 0,
+    crack_coverage_pct REAL NOT NULL DEFAULT 0,
+    pattern TEXT NOT NULL DEFAULT '',
+    suggested_category TEXT NOT NULL DEFAULT 'General',
+    suggested_priority TEXT NOT NULL DEFAULT 'Medium',
+    safety_flag INTEGER NOT NULL DEFAULT 0,
+    safety_note TEXT NOT NULL DEFAULT '',
+    summary TEXT NOT NULL DEFAULT '',
+    recommendations_json TEXT NOT NULL DEFAULT '[]',
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+CREATE INDEX IF NOT EXISTS idx_defect_analyses_defect_id ON defect_analyses(defect_id);
+```
+
+### 7.3 AI Analyzer Package (`internal/ai/analyzer.go`)
+- Interface `Analyzer`:
+  `Analyze(ctx context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error)`
+- `New(apiKey, modelName string) Analyzer`:
+  - Always includes a pure-Go offline **Local CV Crack & Surface Analyzer** (`engine: "local-cv"`):
+    - Decodes JPEG/PNG via stdlib `image/jpeg`, `image/png` (gracefully falls back to text+heuristic analysis for WebP or when `photoData` is empty).
+    - Computes grayscale Sobel edge energy, dark-ridge crack pixel ratio, and linear connectivity to classify `crack_detected`, `severity` (`None`/`Hairline`/`Moderate`/`Severe`), `confidence`, `crack_coverage_pct`, and `pattern`.
+    - Combines CV findings with defect text (`title`, `location`, `description`, `category`, `priority`) to recommend `suggested_category`, `suggested_priority`, `safety_flag`/`safety_note`, `summary`, and 3–5 concrete construction remediation `recommendations`.
+  - When `apiKey != ""` (from `GEMINI_API_KEY` env var; optional `GEMINI_MODEL`, default `"gemini-2.5-flash"`), calls Gemini Vision API with 15s timeout and falls back cleanly to `local-cv` on network/API/parse error.
+
+### 7.4 REST API Endpoints (`internal/handler/api.go`)
+- **`POST /api/defects/{id}/analyze`**:
+  - Protected by existing `/api/...` middleware (`Content-Type: application/json`, `X-CSRF-Token`, 8 KiB limit, rate limiter).
+  - Body: `{}` or `{"photo_id": 123}` (`DisallowUnknownFields()`). If `photo_id` is omitted or `0`, uses the defect's latest attached photo (if any), or runs text-only suggestions if the defect has no photos yet. If `photo_id > 0` does not belong to defect `{id}`, returns `404 not_found`. If `photo_id < 0`, returns `400 bad_request`.
+  - Saves the result in `defect_analyses` and returns `200 OK` with `{"analysis": {...}}`.
+- **`GET /api/defects/{id}/analysis`**:
+  - Returns the latest saved analysis for defect `{id}`: `200 OK` with `{"analysis": {...}}` (or `{"analysis": null}` if none saved yet). `400` invalid ID, `404` defect not found.
+
+### 7.5 Repository & Service Signatures
+- `repository.DefectRepository` additions:
+  - `SaveAnalysis(ctx context.Context, a model.Analysis) (model.Analysis, error)`
+  - `LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error)` (returns `nil, nil` if defect exists with no analyses yet; `nil, ErrNotFound` if defect does not exist).
+- `service.DefectService`:
+  - `NewWithDeps(repo repository.DefectRepository, uploadsDir string, analyzer ai.Analyzer) *DefectService` (existing `New` and `NewWithUploads` keep working and default to `ai.New("", "")`).
+  - `AnalyzeDefect(ctx context.Context, defectID, photoID int) (model.Analysis, error)`
+  - `LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error)`
