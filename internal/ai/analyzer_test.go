@@ -6,6 +6,7 @@ import (
 	"image"
 	"image/color"
 	"image/png"
+	"strings"
 	"testing"
 
 	"siteinspect/internal/model"
@@ -292,5 +293,138 @@ func TestWebPFallbackDoesNotError(t *testing.T) {
 	}
 	if res.Summary == "" {
 		t.Fatalf("expected non-empty Summary")
+	}
+}
+
+func makeVividLogoPNG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 160, 160
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+
+	bg := color.RGBA{R: 255, G: 255, B: 255, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+
+	// Bold red and blue geometric logo bars on a white background.
+	red := color.RGBA{R: 225, G: 25, B: 25, A: 255}
+	blue := color.RGBA{R: 20, G: 75, B: 220, A: 255}
+	for y := 30; y < 80; y++ {
+		for x := 25; x < 135; x++ {
+			img.SetRGBA(x, y, red)
+		}
+	}
+	for y := 90; y < 130; y++ {
+		for x := 40; x < 120; x++ {
+			img.SetRGBA(x, y, blue)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode vivid logo png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeMonochromeLogoPNG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 160, 160
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+
+	bg := color.RGBA{R: 252, G: 252, B: 252, A: 255}
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, bg)
+		}
+	}
+
+	// Heavy solid black emblem (>20% area) on a flat white background.
+	ink := color.RGBA{R: 15, G: 15, B: 15, A: 255}
+	for y := 24; y < 136; y++ {
+		for x := 24; x < 136; x++ {
+			if y < 48 || y >= 112 || x < 48 || x >= 112 {
+				img.SetRGBA(x, y, ink)
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode monochrome logo png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestLocalCVRejectsGraphicLogoFalsePositive(t *testing.T) {
+	analyzer := New("", "")
+	cases := []struct {
+		name string
+		png  []byte
+	}{
+		{name: "vivid colored logo", png: makeVividLogoPNG(t)},
+		{name: "bold monochrome logo", png: makeMonochromeLogoPNG(t)},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := analyzer.Analyze(context.Background(), model.Defect{
+				Title:       "Concrete crack test upload",
+				Location:    "Level 02 lobby",
+				Description: "Uploaded graphic logo by mistake",
+				Category:    "General",
+				Priority:    "Medium",
+			}, tc.png, "image/png")
+			if err != nil {
+				t.Fatalf("Analyze %s: %v", tc.name, err)
+			}
+			if res.Engine != "local-cv" {
+				t.Fatalf("Engine = %q, want local-cv", res.Engine)
+			}
+			if res.CrackDetected {
+				t.Fatalf("expected CrackDetected=false for %s, got %+v", tc.name, res)
+			}
+			if res.Severity != "None" {
+				t.Fatalf("Severity = %q, want None", res.Severity)
+			}
+			if res.Confidence != 0.15 {
+				t.Fatalf("Confidence = %v, want 0.15", res.Confidence)
+			}
+			if res.CrackCoveragePct != 0 {
+				t.Fatalf("CrackCoveragePct = %v, want 0", res.CrackCoveragePct)
+			}
+			if res.Pattern != "Non-construction / Graphic image" {
+				t.Fatalf("Pattern = %q, want Non-construction / Graphic image", res.Pattern)
+			}
+			if res.SafetyFlag {
+				t.Fatalf("expected SafetyFlag=false for graphic logo")
+			}
+			if !strings.Contains(res.Summary, "GEMINI_API_KEY") {
+				t.Fatalf("Summary %q should recommend GEMINI_API_KEY", res.Summary)
+			}
+			if len(res.Recommendations) == 0 {
+				t.Fatalf("expected non-empty Recommendations")
+			}
+		})
+	}
+}
+
+func TestDefaultGeminiModelAndHardenedPrompt(t *testing.T) {
+	a := New("dummy-key", "")
+	h, ok := a.(*hybridAnalyzer)
+	if !ok {
+		t.Fatalf("expected *hybridAnalyzer when apiKey is set, got %T", a)
+	}
+	if h.modelName != "gemini-2.5-pro" {
+		t.Fatalf("default modelName = %q, want gemini-2.5-pro", h.modelName)
+	}
+
+	prompt := buildGeminiPrompt(model.Defect{Title: "Wall check"}, true)
+	for _, want := range []string{"Non-construction / Graphic image", "logo", "construction"} {
+		if !strings.Contains(prompt, want) {
+			t.Fatalf("prompt missing expected guard text %q", want)
+		}
 	}
 }

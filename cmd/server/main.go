@@ -42,7 +42,7 @@ func run() error {
 	}
 	defer repo.Close()
 	uploadsDir := env("UPLOADS_DIR", "uploads")
-	analyzer := ai.New(os.Getenv("GEMINI_API_KEY"), env("GEMINI_MODEL", "gemini-2.5-flash"))
+	analyzer := ai.New(os.Getenv("GEMINI_API_KEY"), env("GEMINI_MODEL", "gemini-2.5-pro"))
 	defects := service.NewWithDeps(repo, uploadsDir, analyzer)
 	pages, err := handler.New(defects, "templates")
 	if err != nil {

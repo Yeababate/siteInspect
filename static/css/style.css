@@ -2236,26 +2236,55 @@ dialog.lightbox-modal::backdrop {
 /* AI Crack Detection & Suggestions (#ai-section) */
 #ai-section .modal-section-header {
   align-items: center;
+  flex-wrap: wrap;
+  gap: 8px 12px;
 }
 
-.ai-engine-badge {
+.ai-engine-badge,
+#ai-engine-badge {
   display: inline-flex;
   align-items: center;
-  padding: 2px 9px;
+  gap: 6px;
+  max-width: 100%;
+  padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid var(--accent-border);
-  background: var(--accent-soft);
-  color: var(--accent-ink);
+  border: 1px solid var(--line-strong);
+  background: var(--surface-subtle);
+  color: var(--ink-secondary);
   font-family: var(--font-mono);
   font-size: 11px;
   font-weight: 650;
+  line-height: 1.35;
   letter-spacing: 0.02em;
 }
 
-.ai-engine-badge[data-engine="gemini-vision"] {
+#ai-engine-badge::before {
+  content: "";
+  width: 6px;
+  height: 6px;
+  border-radius: 999px;
+  background: currentColor;
+  flex-shrink: 0;
+}
+
+#ai-engine-badge[data-engine="local-cv"] {
+  border-color: var(--amber-border);
+  background: var(--amber-soft);
+  color: var(--amber-ink);
+}
+
+#ai-engine-badge[data-engine="local-cv"]::before {
+  background: var(--amber);
+}
+
+#ai-engine-badge[data-engine="gemini-vision"] {
   border-color: var(--emerald-border);
-  background: var(--emerald-soft);
+  background: linear-gradient(135deg, var(--accent-soft) 0%, var(--emerald-soft) 100%);
   color: var(--emerald-ink);
+}
+
+#ai-engine-badge[data-engine="gemini-vision"]::before {
+  background: var(--emerald);
 }
 
 .ai-controls {

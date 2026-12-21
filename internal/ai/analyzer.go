@@ -23,7 +23,7 @@ import (
 )
 
 const (
-	defaultGeminiModel = "gemini-2.5-flash"
+	defaultGeminiModel = "gemini-2.5-pro"
 	geminiTimeout      = 15 * time.Second
 	maxAnalysisDim     = 256
 )
@@ -211,7 +211,7 @@ func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect,
 	}
 
 	return model.Analysis{
-		Engine:            "gemini-vision",
+		Engine:            "gemini-vision:" + h.modelName,
 		CrackDetected:     parsed.CrackDetected,
 		Severity:          severity,
 		Confidence:        round2(clamp(parsed.Confidence, 0, 1)),
@@ -230,7 +230,11 @@ func buildGeminiPrompt(defect model.Defect, hasPhoto bool) string {
 	var b strings.Builder
 	b.WriteString("You are a construction site inspection AI specializing in structural crack detection and defect remediation.\n")
 	if hasPhoto {
-		b.WriteString("Analyze the attached site inspection photo together with the defect metadata.\n")
+		b.WriteString("FIRST, verify whether the attached image depicts a real construction or building surface, structure, or installation.\n")
+		b.WriteString("If the image is a logo, graphic, illustration, screenshot, text, or non-construction object, you MUST return:\n")
+		b.WriteString(`- "crack_detected": false, "severity": "None", "confidence": 0.05 (must be <= 0.15), "crack_coverage_pct": 0, "pattern": "Non-construction / Graphic image", "safety_flag": false, "safety_note": ""` + "\n")
+		b.WriteString("and explain in \"summary\" that the uploaded image does not appear to be a construction surface.\n")
+		b.WriteString("Otherwise, analyze the attached site inspection photo together with the defect metadata.\n")
 	} else {
 		b.WriteString("No photo is attached; provide a text-only engineering assessment based on the defect metadata (set crack_detected=false and crack_coverage_pct=0).\n")
 	}
@@ -241,7 +245,7 @@ func buildGeminiPrompt(defect model.Defect, hasPhoto bool) string {
 - "severity": one of "None", "Hairline", "Moderate", "Severe"
 - "confidence": number from 0.0 to 1.0
 - "crack_coverage_pct": number from 0.0 to 100.0
-- "pattern": one of "Linear / Structural", "Map / Crazing", "Surface Staining / Moisture", "No obvious cracking"
+- "pattern": one of "Linear / Structural", "Map / Crazing", "Surface Staining / Moisture", "No obvious cracking", "Non-construction / Graphic image"
 - "suggested_category": one of "General", "Structural", "Electrical", "Plumbing", "HVAC", "Finishing", "Safety"
 - "suggested_priority": one of "Low", "Medium", "High"
 - "safety_flag": boolean
@@ -295,6 +299,25 @@ func (l *localCVAnalyzer) Analyze(_ context.Context, defect model.Defect, photoD
 		metrics.coveragePct = 0.0
 	}
 
+	if metrics.pattern == "Non-construction / Graphic image" {
+		suggestedCategory := normalizeCategory(defect.Category, "General")
+		suggestedPriority := normalizePriority(defect.Priority, "Low")
+		return model.Analysis{
+			Engine:            "local-cv",
+			CrackDetected:     false,
+			Severity:          "None",
+			Confidence:        0.15,
+			CrackCoveragePct:  0,
+			Pattern:           "Non-construction / Graphic image",
+			SuggestedCategory: suggestedCategory,
+			SuggestedPriority: suggestedPriority,
+			SafetyFlag:        false,
+			SafetyNote:        "",
+			Summary:           buildSummary(defect, metrics, suggestedCategory),
+			Recommendations:   buildRecommendations(suggestedCategory, false, "None", metrics.pattern, false),
+		}, nil
+	}
+
 	suggestedCategory := inferCategory(combinedText, defect.Category, metrics)
 	safetyFlag, safetyNote := inferSafety(combinedText, suggestedCategory, metrics)
 	suggestedPriority := inferPriority(combinedText, defect.Priority, metrics, safetyFlag)
@@ -327,13 +350,24 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 		return cvMetrics{}
 	}
 
-	gray, w, h := toDownsampledGrayscale(img, maxAnalysisDim)
+	gray, vividPixels, w, h := downsampleForAnalysis(img, maxAnalysisDim)
 	if w < 3 || h < 3 {
 		return cvMetrics{
 			decoded:    true,
 			severity:   "None",
 			confidence: 0.55,
 			pattern:    "No obvious cracking",
+		}
+	}
+
+	if isGraphicOrLogo(gray, vividPixels, w, h) {
+		return cvMetrics{
+			decoded:       true,
+			crackDetected: false,
+			severity:      "None",
+			confidence:    0.15,
+			coveragePct:   0,
+			pattern:       "Non-construction / Graphic image",
 		}
 	}
 
@@ -579,11 +613,11 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 	}
 }
 
-func toDownsampledGrayscale(img image.Image, maxDim int) ([]float64, int, int) {
+func downsampleForAnalysis(img image.Image, maxDim int) ([]float64, int, int, int) {
 	b := img.Bounds()
 	srcW, srcH := b.Dx(), b.Dy()
 	if srcW <= 0 || srcH <= 0 {
-		return nil, 0, 0
+		return nil, 0, 0, 0
 	}
 	dstW, dstH := srcW, srcH
 	if srcW > maxDim || srcH > maxDim {
@@ -596,17 +630,101 @@ func toDownsampledGrayscale(img image.Image, maxDim int) ([]float64, int, int) {
 		}
 	}
 	gray := make([]float64, dstW*dstH)
+	vividPixels := 0
 	for y := 0; y < dstH; y++ {
 		sy := b.Min.Y + (y*srcH)/dstH
 		row := y * dstW
 		for x := 0; x < dstW; x++ {
 			sx := b.Min.X + (x*srcW)/dstW
-			r, g, bl, _ := img.At(sx, sy).RGBA()
+			r16, g16, b16, _ := img.At(sx, sy).RGBA()
+			r := float64(r16) / 257.0
+			g := float64(g16) / 257.0
+			bl := float64(b16) / 257.0
 			// Rec. 601 luminance scaled to 0..255.
-			gray[row+x] = (0.299*float64(r) + 0.587*float64(g) + 0.114*float64(bl)) / 257.0
+			gray[row+x] = 0.299*r + 0.587*g + 0.114*bl
+
+			maxC := max(r, max(g, bl))
+			minC := min(r, min(g, bl))
+			chroma := maxC - minC
+			if maxC >= 60.0 && chroma >= 65.0 && (chroma/maxC) >= 0.55 {
+				vividPixels++
+			}
 		}
 	}
-	return gray, dstW, dstH
+	return gray, vividPixels, dstW, dstH
+}
+
+func isGraphicOrLogo(gray []float64, vividPixels, w, h int) bool {
+	total := w * h
+	if total == 0 {
+		return false
+	}
+
+	vividRatio := float64(vividPixels) / float64(total)
+	if vividRatio >= 0.12 {
+		return true
+	}
+
+	flatPixels := 0
+	interior := (w - 1) * (h - 1)
+	if interior > 0 {
+		for y := 1; y < h; y++ {
+			row := y * w
+			prevRow := (y - 1) * w
+			for x := 1; x < w; x++ {
+				v := gray[row+x]
+				if math.Abs(v-gray[row+x-1]) <= 4.0 && math.Abs(v-gray[prevRow+x]) <= 4.0 {
+					flatPixels++
+				}
+			}
+		}
+	}
+	flatRatio := 0.0
+	if interior > 0 {
+		flatRatio = float64(flatPixels) / float64(interior)
+	}
+
+	if vividRatio >= 0.05 && flatRatio >= 0.70 {
+		return true
+	}
+
+	// Check for bimodal/flat-color vector graphics (e.g., heavy solid black or
+	// monochrome logos with thick stroke/fill area > 12% on a flat background).
+	var bins [16]int
+	for _, v := range gray {
+		idx := int(v) / 16
+		if idx < 0 {
+			idx = 0
+		} else if idx > 15 {
+			idx = 15
+		}
+		bins[idx]++
+	}
+
+	domBin := 0
+	for i := 1; i < len(bins); i++ {
+		if bins[i] > bins[domBin] {
+			domBin = i
+		}
+	}
+	domCenter := float64(domBin)*16.0 + 8.0
+	contrastPixels := 0
+	for _, v := range gray {
+		if math.Abs(v-domCenter) >= 40.0 {
+			contrastPixels++
+		}
+	}
+	contrastRatio := float64(contrastPixels) / float64(total)
+
+	sortedBins := make([]int, len(bins))
+	copy(sortedBins, bins[:])
+	sort.Slice(sortedBins, func(i, j int) bool {
+		return sortedBins[i] > sortedBins[j]
+	})
+	top2Ratio := float64(sortedBins[0]+sortedBins[1]) / float64(total)
+	top3Ratio := float64(sortedBins[0]+sortedBins[1]+sortedBins[2]) / float64(total)
+
+	return contrastRatio > 0.12 && flatRatio >= 0.65 && (top2Ratio >= 0.75 || top3Ratio >= 0.85)
 }
 
 func buildIntegralImage(gray []float64, w, h int) []float64 {
@@ -707,6 +825,9 @@ func buildSummary(defect model.Defect, m cvMetrics, category string) string {
 	if !m.decoded {
 		return fmt.Sprintf("Text-only %s assessment for %s (no decodable JPEG/PNG photo analyzed); attach a clear close-up photo to enable visual crack measurement.", strings.ToLower(category), loc)
 	}
+	if m.pattern == "Non-construction / Graphic image" {
+		return fmt.Sprintf("Offline CV detected a high-contrast graphic or logo rather than a construction surface for %s; upload a site photo or configure GEMINI_API_KEY for full vision AI analysis.", loc)
+	}
 	if m.crackDetected {
 		return fmt.Sprintf("Detected %s %s cracking (%.2f%% surface coverage) at %s; recommend baseline width measurement and %s remediation review.",
 			strings.ToLower(m.severity), strings.ToLower(m.pattern), m.coveragePct, loc, strings.ToLower(category))
@@ -731,6 +852,15 @@ func buildRecommendations(category string, crackDetected bool, severity, pattern
 		if safetyFlag {
 			recs = append(recs, "Restrict heavy point loads and cordon off any overhead spalling risk zone until cleared.")
 		}
+		return recs
+	}
+
+	if pattern == "Non-construction / Graphic image" {
+		recs = append(recs,
+			"Upload a clear, well-lit close-up photo of the actual construction surface or defect.",
+			"Avoid uploading logos, screenshots, diagrams, or synthetic graphics for visual crack inspection.",
+			"Configure GEMINI_API_KEY to enable Gemini Vision AI for full scene verification and defect analysis.",
+		)
 		return recs
 	}
 

@@ -1608,6 +1608,32 @@
     aiPhotoSelect.value = hasPrev ? prevValue : '0';
   }
 
+  function describeAnalysisEngine(rawEngine) {
+    const engine = typeof rawEngine === 'string' ? rawEngine.trim() : '';
+    if (engine.startsWith('gemini-vision')) {
+      const colonIdx = engine.indexOf(':');
+      const model = colonIdx >= 0 ? engine.slice(colonIdx + 1).trim() : '';
+      const label = model ? 'Gemini Vision · ' + model : 'Gemini Vision';
+      return {
+        engineKey: 'gemini-vision',
+        badgeText: label,
+        noteLabel: label,
+      };
+    }
+    if (!engine || engine === 'local-cv') {
+      return {
+        engineKey: 'local-cv',
+        badgeText: 'Offline CV (set GEMINI_API_KEY for AI Vision)',
+        noteLabel: 'Offline CV',
+      };
+    }
+    return {
+      engineKey: engine,
+      badgeText: engine,
+      noteLabel: engine,
+    };
+  }
+
   function renderAnalysis(analysis) {
     currentAnalysis = analysis || null;
     if (!analysis) {
@@ -1632,9 +1658,9 @@
     if (aiResults) aiResults.hidden = false;
 
     if (aiEngineBadge) {
-      const engine = analysis.engine || 'local-cv';
-      aiEngineBadge.dataset.engine = engine;
-      aiEngineBadge.textContent = engine === 'gemini-vision' ? 'Gemini Vision' : 'Local CV';
+      const engineInfo = describeAnalysisEngine(analysis.engine);
+      aiEngineBadge.dataset.engine = engineInfo.engineKey;
+      aiEngineBadge.textContent = engineInfo.badgeText;
       aiEngineBadge.hidden = false;
     }
 
@@ -1715,7 +1741,7 @@
   function formatAnalysisNote(analysis) {
     const confPct = Math.min(100, Math.max(0, Math.round(Number(analysis.confidence || 0) * 100)));
     const cov = Number(analysis.crack_coverage_pct || 0).toFixed(1);
-    const engineLabel = analysis.engine === 'gemini-vision' ? 'Gemini Vision' : 'Local CV';
+    const engineLabel = describeAnalysisEngine(analysis.engine).noteLabel;
     const lines = [
       'AI Crack Analysis (' + engineLabel + ')',
       'Status: ' +
