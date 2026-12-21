@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -30,6 +31,9 @@ func main() {
 }
 
 func run() error {
+	if err := loadDotEnv(".env"); err != nil {
+		return fmt.Errorf("load .env: %w", err)
+	}
 	addr := env("ADDR", "127.0.0.1:8080")
 	origin := env("SITE_ORIGIN", "http://"+addr)
 	username, password := env("APP_USER", "inspector"), os.Getenv("APP_PASSWORD")
@@ -90,7 +94,7 @@ func run() error {
 			server.Close()
 		}
 	}()
-	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "authentication", password != "")
+	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "authentication", password != "", "ai_vision", os.Getenv("GEMINI_API_KEY") != "")
 	err = server.Serve(listener)
 	stop()
 	<-finished
@@ -106,6 +110,45 @@ func env(key, fallback string) string {
 		return value
 	}
 	return fallback
+}
+
+// loadDotEnv reads KEY=VALUE pairs from path if it exists without overwriting
+// variables already present in the process environment.
+func loadDotEnv(path string) error {
+	file, err := os.Open(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	defer file.Close()
+	scanner := bufio.NewScanner(file)
+	for scanner.Scan() {
+		line := strings.TrimSpace(scanner.Text())
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		line = strings.TrimPrefix(line, "export ")
+		key, value, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		key = strings.TrimSpace(key)
+		value = strings.TrimSpace(value)
+		if key == "" {
+			continue
+		}
+		if len(value) >= 2 && ((value[0] == '"' && value[len(value)-1] == '"') || (value[0] == '\'' && value[len(value)-1] == '\'')) {
+			value = value[1 : len(value)-1]
+		}
+		if _, exists := os.LookupEnv(key); !exists {
+			if err := os.Setenv(key, value); err != nil {
+				return err
+			}
+		}
+	}
+	return scanner.Err()
 }
 
 func validateConfig(addr, origin, password string) error {
