@@ -360,17 +360,6 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 		}
 	}
 
-	if isGraphicOrLogo(gray, vividPixels, w, h) {
-		return cvMetrics{
-			decoded:       true,
-			crackDetected: false,
-			severity:      "None",
-			confidence:    0.15,
-			coveragePct:   0,
-			pattern:       "Non-construction / Graphic image",
-		}
-	}
-
 	// Build 2D integral image for fast O(1) local neighborhood mean computation.
 	integral := buildIntegralImage(gray, w, h)
 
@@ -394,15 +383,30 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 		}
 	}
 
+	if isGraphicOrLogo(gray, integral, sobel, vividPixels, w, h) {
+		return cvMetrics{
+			decoded:       true,
+			crackDetected: false,
+			severity:      "None",
+			confidence:    0.15,
+			coveragePct:   0,
+			pattern:       "Non-construction / Graphic image",
+		}
+	}
+
 	// Adaptive local window radius (~5px on typical images, smaller on tiny images).
 	radius := 5
 	if minDim := min(w, h); minDim < 24 {
 		radius = max(2, minDim/5)
 	}
+	largeRadius := max(radius*3, 15)
 
 	// Identify candidate dark-ridge crack pixels: significantly darker than local
 	// neighborhood AND accompanied by strong Sobel edge energy on or adjacent to the pixel.
+	// Also track broader dark regions so we can identify thick solid dark interiors
+	// (e.g. logo letters, shadows, or solid blocks) and distinguish them from thin filaments.
 	candidate := make([]bool, w*h)
+	darkRegion := make([]bool, w*h)
 	const (
 		darkContrastThreshold = 20.0
 		edgeEnergyThreshold   = 26.0
@@ -410,6 +414,9 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 	for y := 1; y < h-1; y++ {
 		for x := 1; x < w-1; x++ {
 			idx := y*w + x
+			if windowMean(integral, w, h, x, y, largeRadius)-gray[idx] >= darkContrastThreshold {
+				darkRegion[idx] = true
+			}
 			localMean := windowMean(integral, w, h, x, y, radius)
 			darkContrast := localMean - gray[idx]
 			if darkContrast < darkContrastThreshold {
@@ -432,8 +439,33 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 		}
 	}
 
+	// Mark deep solid dark interior pixels (entire 5x5 neighborhood is dark).
+	// Real 1-4px crack filaments have almost no deep dark interior, whereas thick
+	// logo strokes and solid dark shapes have large deep interiors right beside their edges.
+	deepDark := make([]bool, w*h)
+	for y := 2; y < h-2; y++ {
+		for x := 2; x < w-2; x++ {
+			if !darkRegion[y*w+x] {
+				continue
+			}
+			allDark := true
+			for dy := -2; dy <= 2 && allDark; dy++ {
+				row := (y + dy) * w
+				for dx := -2; dx <= 2; dx++ {
+					if !darkRegion[row+x+dx] {
+						allDark = false
+						break
+					}
+				}
+			}
+			if allDark {
+				deepDark[y*w+x] = true
+			}
+		}
+	}
+
 	// 8-connected component analysis to filter out isolated pixel noise and
-	// evaluate linear connectivity / branching.
+	// evaluate thin-filament geometry, linear connectivity, and branching.
 	visited := make([]bool, w*h)
 	minCompPixels := 4
 	if min(w, h) < 24 {
@@ -448,11 +480,12 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 		aspect float64
 	}
 	var (
-		confirmedPixels int
-		significant     []compStats
-		maxSpan         int
-		edgeEnergySum   float64
-		contrastSum     float64
+		confirmedPixels  int
+		significant      []compStats
+		maxSpan          int
+		edgeEnergySum    float64
+		contrastSum      float64
+		boundaryRatioSum float64
 	)
 
 	queue := make([]int, 0, 64)
@@ -469,6 +502,8 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 			minY, maxY := y, y
 			compEdgeSum := 0.0
 			compContrastSum := 0.0
+			boundaryCount := 0
+			deepTouchCount := 0
 
 			for head := 0; head < len(queue); head++ {
 				cur := queue[head]
@@ -487,6 +522,29 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 				}
 				compEdgeSum += sobel[cur]
 				compContrastSum += math.Max(0, windowMean(integral, w, h, cx, cy, radius)-gray[cur])
+
+				if !candidate[(cy-1)*w+cx] || !candidate[(cy+1)*w+cx] || !candidate[cy*w+(cx-1)] || !candidate[cy*w+(cx+1)] {
+					boundaryCount++
+				}
+
+				touchesDeep := false
+				for dy := -2; dy <= 2 && !touchesDeep; dy++ {
+					ny := cy + dy
+					if ny < 0 || ny >= h {
+						continue
+					}
+					nRow := ny * w
+					for dx := -2; dx <= 2; dx++ {
+						nx := cx + dx
+						if nx >= 0 && nx < w && deepDark[nRow+nx] {
+							touchesDeep = true
+							break
+						}
+					}
+				}
+				if touchesDeep {
+					deepTouchCount++
+				}
 
 				for dy := -1; dy <= 1; dy++ {
 					ny := cy + dy
@@ -516,10 +574,21 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 			span := max(spanX, spanY)
 			minSpan := min(spanX, spanY)
 			aspect := float64(span) / float64(max(minSpan, 1))
+			boundaryRatio := float64(boundaryCount) / float64(count)
+			deepTouchRatio := float64(deepTouchCount) / float64(count)
+
+			// Reject rims of thick solid dark blocks/typography and compact non-filament blobs.
+			if deepTouchRatio >= 0.35 {
+				continue
+			}
+			if boundaryRatio < 0.45 && aspect < 2.5 {
+				continue
+			}
 
 			confirmedPixels += count
 			edgeEnergySum += compEdgeSum
 			contrastSum += compContrastSum
+			boundaryRatioSum += boundaryRatio * float64(count)
 			if span > maxSpan {
 				maxSpan = span
 			}
@@ -563,17 +632,25 @@ func analyzeImageCV(photoData []byte) cvMetrics {
 
 		avgContrast := contrastSum / float64(max(confirmedPixels, 1))
 		avgEdge := edgeEnergySum / float64(max(confirmedPixels, 1))
+		avgBoundaryRatio := boundaryRatioSum / float64(max(confirmedPixels, 1))
 		spanRatio := float64(maxSpan) / float64(max(min(w, h), 1))
-		conf := 0.55 +
-			0.18*clamp(avgContrast/80.0, 0, 1) +
-			0.12*clamp(avgEdge/70.0, 0, 1) +
-			0.10*clamp(spanRatio, 0, 1)
+
+		contrastScore := clamp((avgContrast-darkContrastThreshold)/70.0, 0, 1)
+		thinnessScore := clamp((avgBoundaryRatio-0.45)/0.45, 0, 1)
+		continuityScore := clamp(spanRatio/0.65, 0, 1)
+		edgeScore := clamp((avgEdge-20.0)/60.0, 0, 1)
+
+		conf := 0.35 +
+			0.22*contrastScore +
+			0.16*thinnessScore +
+			0.15*continuityScore +
+			0.07*edgeScore
 
 		return cvMetrics{
 			decoded:       true,
 			crackDetected: true,
 			severity:      severity,
-			confidence:    clamp(conf, 0.55, 0.95),
+			confidence:    clamp(conf, 0.35, 0.95),
 			coveragePct:   clamp(coveragePct, 0, 100),
 			pattern:       pattern,
 		}
@@ -654,7 +731,7 @@ func downsampleForAnalysis(img image.Image, maxDim int) ([]float64, int, int, in
 	return gray, vividPixels, dstW, dstH
 }
 
-func isGraphicOrLogo(gray []float64, vividPixels, w, h int) bool {
+func isGraphicOrLogo(gray, integral, sobel []float64, vividPixels, w, h int) bool {
 	total := w * h
 	if total == 0 {
 		return false
@@ -665,41 +742,46 @@ func isGraphicOrLogo(gray []float64, vividPixels, w, h int) bool {
 		return true
 	}
 
-	flatPixels := 0
-	interior := (w - 1) * (h - 1)
-	if interior > 0 {
-		for y := 1; y < h; y++ {
-			row := y * w
-			prevRow := (y - 1) * w
-			for x := 1; x < w; x++ {
-				v := gray[row+x]
-				if math.Abs(v-gray[row+x-1]) <= 4.0 && math.Abs(v-gray[prevRow+x]) <= 4.0 {
-					flatPixels++
-				}
+	// Measure JPEG-resilient near-flat neighborhood ratio (|lum - localMean| <= 6),
+	// extreme luminance distribution, and 16-bin luminance histogram.
+	nearFlatPixels := 0
+	nearBlack := 0
+	nearWhite := 0
+	midTone := 0
+	var bins [16]int
+	for y := 0; y < h; y++ {
+		row := y * w
+		for x := 0; x < w; x++ {
+			v := gray[row+x]
+			if math.Abs(v-windowMean(integral, w, h, x, y, 2)) <= 6.0 {
+				nearFlatPixels++
 			}
+			if v < 40.0 {
+				nearBlack++
+			} else if v > 215.0 {
+				nearWhite++
+			} else {
+				midTone++
+			}
+			idx := int(v) / 16
+			if idx < 0 {
+				idx = 0
+			} else if idx > 15 {
+				idx = 15
+			}
+			bins[idx]++
 		}
 	}
-	flatRatio := 0.0
-	if interior > 0 {
-		flatRatio = float64(flatPixels) / float64(interior)
-	}
 
-	if vividRatio >= 0.05 && flatRatio >= 0.70 {
+	nearFlatRatio := float64(nearFlatPixels) / float64(total)
+	if vividRatio >= 0.05 && nearFlatRatio >= 0.65 {
 		return true
 	}
 
-	// Check for bimodal/flat-color vector graphics (e.g., heavy solid black or
-	// monochrome logos with thick stroke/fill area > 12% on a flat background).
-	var bins [16]int
-	for _, v := range gray {
-		idx := int(v) / 16
-		if idx < 0 {
-			idx = 0
-		} else if idx > 15 {
-			idx = 15
-		}
-		bins[idx]++
-	}
+	nearBlackRatio := float64(nearBlack) / float64(total)
+	nearWhiteRatio := float64(nearWhite) / float64(total)
+	extremeRatio := nearBlackRatio + nearWhiteRatio
+	midToneRatio := float64(midTone) / float64(total)
 
 	domBin := 0
 	for i := 1; i < len(bins); i++ {
@@ -708,13 +790,27 @@ func isGraphicOrLogo(gray []float64, vividPixels, w, h int) bool {
 		}
 	}
 	domCenter := float64(domBin)*16.0 + 8.0
-	contrastPixels := 0
-	for _, v := range gray {
-		if math.Abs(v-domCenter) >= 40.0 {
-			contrastPixels++
+
+	fgMask := make([]bool, total)
+	fgCount := 0
+	for i, v := range gray {
+		if math.Abs(v-domCenter) >= 35.0 {
+			fgMask[i] = true
+			fgCount++
 		}
 	}
-	contrastRatio := float64(contrastPixels) / float64(total)
+	contrastRatio := float64(fgCount) / float64(total)
+
+	// Dark/black-background graphic or logo (e.g. monochrome/metallic emblem on black).
+	if nearBlackRatio >= 0.55 && nearFlatRatio >= 0.60 && midToneRatio <= 0.45 {
+		return true
+	}
+
+	// Bimodal extreme-luminance graphic (e.g. high-contrast white/black logos, text,
+	// or emblems with low mid-tone textured surface area, resilient to JPEG ringing).
+	if extremeRatio >= 0.75 && midToneRatio <= 0.25 && nearFlatRatio >= 0.60 && contrastRatio >= 0.03 {
+		return true
+	}
 
 	sortedBins := make([]int, len(bins))
 	copy(sortedBins, bins[:])
@@ -724,7 +820,55 @@ func isGraphicOrLogo(gray []float64, vividPixels, w, h int) bool {
 	top2Ratio := float64(sortedBins[0]+sortedBins[1]) / float64(total)
 	top3Ratio := float64(sortedBins[0]+sortedBins[1]+sortedBins[2]) / float64(total)
 
-	return contrastRatio > 0.12 && flatRatio >= 0.65 && (top2Ratio >= 0.75 || top3Ratio >= 0.85)
+	if contrastRatio > 0.12 && nearFlatRatio >= 0.65 && (top2Ratio >= 0.75 || top3Ratio >= 0.85) {
+		return true
+	}
+
+	// Thick solid stroke / filled emblem geometry on a near-flat background:
+	// unlike thin 1-4px crack filaments, logo letters and wings contain thick solid
+	// interiors (all pixels in a 5x5 neighborhood belong to the foreground shape)
+	// bounded by sharp graphic edges.
+	if fgCount >= 40 && nearFlatRatio >= 0.60 && contrastRatio >= 0.04 && w >= 5 && h >= 5 {
+		deepFgCount := 0
+		fgBoundary := 0
+		fgSharpBoundary := 0
+		for y := 2; y < h-2; y++ {
+			row := y * w
+			for x := 2; x < w-2; x++ {
+				idx := row + x
+				if !fgMask[idx] {
+					continue
+				}
+				if !fgMask[(y-1)*w+x] || !fgMask[(y+1)*w+x] || !fgMask[row+x-1] || !fgMask[row+x+1] {
+					fgBoundary++
+					if sobel[idx] >= 22.0 {
+						fgSharpBoundary++
+					}
+					continue
+				}
+				allFg := true
+				for dy := -2; dy <= 2 && allFg; dy++ {
+					nRow := (y + dy) * w
+					for dx := -2; dx <= 2; dx++ {
+						if !fgMask[nRow+x+dx] {
+							allFg = false
+							break
+						}
+					}
+				}
+				if allFg {
+					deepFgCount++
+				}
+			}
+		}
+		deepFgRatio := float64(deepFgCount) / float64(fgCount)
+		sharpBoundaryRatio := float64(fgSharpBoundary) / float64(max(fgBoundary, 1))
+		if deepFgRatio >= 0.30 && (top3Ratio >= 0.75 || sharpBoundaryRatio >= 0.40) {
+			return true
+		}
+	}
+
+	return false
 }
 
 func buildIntegralImage(gray []float64, w, h int) []float64 {
