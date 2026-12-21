@@ -992,3 +992,233 @@ func TestOllamaVisionFallsBackToLocalCV(t *testing.T) {
 		}
 	})
 }
+
+func makeTexturedWallWithJaggedHoleJPEG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 220, 180
+	img := makeTexturedWallBase(w, h)
+
+	// Draw an irregular jagged dark wall cavity (~2.2% of image area) with rough broken edges
+	// and shaded 3D interior depth (darker toward center, chipped plaster around rim).
+	const cx, cy = 110, 90
+	var seed uint32 = 0x9e3779b9
+	for y := cy - 28; y <= cy+28; y++ {
+		for x := cx - 28; x <= cx+28; x++ {
+			dx := float64(x - cx)
+			dy := float64(y - cy)
+			dist := dx*dx + dy*dy
+			// Deterministic angular jaggedness simulating chipped drywall/plaster edges.
+			angleBucket := int(((dx + 30) * 3) + ((dy + 30) * 5))
+			jag := float64((angleBucket*37)%11 - 5)
+			radius := 15.0 + jag*0.9
+			if dist <= radius*radius {
+				seed = seed*1664525 + 1013904223
+				depthRatio := dist / (radius * radius)
+				lum := int(14.0 + depthRatio*55.0 + float64((seed>>24)%28))
+				if lum > 110 {
+					lum = 110
+				}
+				v := uint8(lum)
+				img.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 82}); err != nil {
+		t.Fatalf("encode jagged wall hole jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeCleanTileGroutGridJPEG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 200, 200
+	img := makeTexturedWallBase(w, h)
+
+	// Perfectly straight axis-aligned 2px tile grout grid (every 40px).
+	grout := color.RGBA{R: 65, G: 65, B: 65, A: 255}
+	for _, gx := range []int{40, 80, 120, 160} {
+		for y := 0; y < h; y++ {
+			img.SetRGBA(gx, y, grout)
+			img.SetRGBA(gx+1, y, grout)
+		}
+	}
+	for _, gy := range []int{40, 80, 120, 160} {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, gy, grout)
+			img.SetRGBA(x, gy+1, grout)
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode tile grout grid jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeSmoothShadowRampJPEG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 220, 180
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+
+	// Textured wall with a smooth global diagonal illumination / shadow gradient ramp
+	// from bright (225) to shadowed (85) across the frame — no sharp crack or localized stain.
+	var seed uint32 = 0x517cc1b7
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			seed = seed*1664525 + 1013904223
+			grain := int((seed>>24)%14) - 7
+			tRatio := (float64(x)/float64(w)*0.75 + float64(y)/float64(h)*0.25)
+			lum := int(225.0-140.0*tRatio) + grain
+			if lum < 0 {
+				lum = 0
+			} else if lum > 255 {
+				lum = 255
+			}
+			v := uint8(lum)
+			img.SetRGBA(x, y, color.RGBA{R: v, G: v, B: v, A: 255})
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode smooth shadow ramp jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeTexturedRustStainJPEG(t *testing.T) []byte {
+	t.Helper()
+	const w, h = 220, 180
+	img := makeTexturedWallBase(w, h)
+
+	// Textured reddish-brown rust/corrosion patch (~10% of image area) on concrete wall.
+	var seed uint32 = 0x243f6a88
+	const cx, cy = 112, 92
+	for y := cy - 36; y <= cy+36; y++ {
+		for x := cx - 44; x <= cx+44; x++ {
+			dx := float64(x-cx) / 42.0
+			dy := float64(y-cy) / 34.0
+			d2 := dx*dx + dy*dy
+			if d2 <= 1.0 {
+				seed = seed*1664525 + 1013904223
+				n := int((seed >> 24) % 24)
+				// Warm rust hue (~20 deg), moderate saturation (~0.55), textured value.
+				r := uint8(152 + n)
+				g := uint8(82 + n/2)
+				b := uint8(52 + n/3)
+				img.SetRGBA(x, y, color.RGBA{R: r, G: g, B: b, A: 255})
+			}
+		}
+	}
+
+	var buf bytes.Buffer
+	if err := jpeg.Encode(&buf, img, &jpeg.Options{Quality: 85}); err != nil {
+		t.Fatalf("encode textured rust stain jpeg: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func TestLocalCVv2Upgrades(t *testing.T) {
+	analyzer := New("", "")
+	ctx := context.Background()
+
+	t.Run("textured wall with jagged dark wall hole", func(t *testing.T) {
+		res, err := analyzer.Analyze(ctx, model.Defect{
+			Title:       "Wall damage observation",
+			Location:    "Corridor B2",
+			Description: "Surface defect reported by inspector",
+			Category:    "General",
+			Priority:    "Medium",
+		}, makeTexturedWallWithJaggedHoleJPEG(t), "image/jpeg")
+		if err != nil {
+			t.Fatalf("Analyze jagged wall hole: %v", err)
+		}
+		if !res.CrackDetected {
+			t.Fatalf("expected CrackDetected=true for jagged wall hole, got %+v", res)
+		}
+		if res.Pattern != "Hole / Spalling / Impact Damage" {
+			t.Fatalf("Pattern = %q, want Hole / Spalling / Impact Damage", res.Pattern)
+		}
+		if res.Severity != "Moderate" && res.Severity != "Severe" {
+			t.Fatalf("Severity = %q, want Moderate or Severe", res.Severity)
+		}
+		if res.SuggestedCategory != "Structural" && res.SuggestedCategory != "Finishing" {
+			t.Fatalf("SuggestedCategory = %q, want Structural or Finishing", res.SuggestedCategory)
+		}
+		if res.Confidence < 0.55 || res.Confidence > 0.95 {
+			t.Fatalf("Confidence = %v, want calibrated value in [0.55, 0.95]", res.Confidence)
+		}
+		if res.CrackCoveragePct <= 0 {
+			t.Fatalf("CrackCoveragePct = %v, want > 0", res.CrackCoveragePct)
+		}
+		if len(res.Recommendations) < 3 {
+			t.Fatalf("expected >= 3 hole remediation recommendations, got %v", res.Recommendations)
+		}
+	})
+
+	t.Run("clean straight tile-grout grid rejected", func(t *testing.T) {
+		res, err := analyzer.Analyze(ctx, model.Defect{
+			Title:       "Tiled wall inspection",
+			Location:    "Restroom L2",
+			Description: "Routine tile joint check",
+			Category:    "Finishing",
+			Priority:    "Low",
+		}, makeCleanTileGroutGridJPEG(t), "image/jpeg")
+		if err != nil {
+			t.Fatalf("Analyze tile grout grid: %v", err)
+		}
+		if res.CrackDetected {
+			t.Fatalf("expected CrackDetected=false for clean straight tile-grout grid, got %+v", res)
+		}
+		if res.Severity != "None" {
+			t.Fatalf("Severity = %q, want None", res.Severity)
+		}
+	})
+
+	t.Run("smooth shadow gradient ramp rejected", func(t *testing.T) {
+		res, err := analyzer.Analyze(ctx, model.Defect{
+			Title:       "Shaded corridor wall",
+			Location:    "Stairwell A",
+			Description: "Afternoon shadow across wall",
+			Category:    "General",
+			Priority:    "Low",
+		}, makeSmoothShadowRampJPEG(t), "image/jpeg")
+		if err != nil {
+			t.Fatalf("Analyze smooth shadow ramp: %v", err)
+		}
+		if res.CrackDetected {
+			t.Fatalf("expected CrackDetected=false for smooth shadow gradient ramp, got %+v", res)
+		}
+		if res.Pattern != "No obvious cracking" {
+			t.Fatalf("Pattern = %q, want No obvious cracking", res.Pattern)
+		}
+	})
+
+	t.Run("textured surface with rust stain patch", func(t *testing.T) {
+		res, err := analyzer.Analyze(ctx, model.Defect{
+			Title:       "Wall discoloration check",
+			Location:    "Parking deck P1",
+			Description: "Discolored patch near anchor plate",
+			Category:    "General",
+			Priority:    "Medium",
+		}, makeTexturedRustStainJPEG(t), "image/jpeg")
+		if err != nil {
+			t.Fatalf("Analyze textured rust stain: %v", err)
+		}
+		if res.CrackDetected {
+			t.Fatalf("expected CrackDetected=false for rust stain patch, got %+v", res)
+		}
+		if res.Pattern != "Surface Staining / Moisture" {
+			t.Fatalf("Pattern = %q, want Surface Staining / Moisture", res.Pattern)
+		}
+		if !strings.Contains(strings.ToLower(res.Summary), "rust") && !strings.Contains(strings.ToLower(res.Summary), "corrosion") {
+			t.Fatalf("Summary %q should mention rust/corrosion treatment", res.Summary)
+		}
+		if len(res.Recommendations) < 3 {
+			t.Fatalf("expected >= 3 rust remediation recommendations, got %v", res.Recommendations)
+		}
+	})
+}
