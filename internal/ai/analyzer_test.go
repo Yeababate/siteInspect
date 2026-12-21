@@ -3,10 +3,14 @@ package ai
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
+	"encoding/json"
 	"image"
 	"image/color"
 	"image/jpeg"
 	"image/png"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
@@ -651,4 +655,340 @@ func TestDefaultGeminiModelAndHardenedPrompt(t *testing.T) {
 			t.Fatalf("prompt missing expected guard text %q", want)
 		}
 	}
+}
+
+func TestNewWithConfigOllamaDefaults(t *testing.T) {
+	t.Run("url without model defaults to gemma3:4b", func(t *testing.T) {
+		a := NewWithConfig(Config{OllamaURL: "http://127.0.0.1:11434/"})
+		h, ok := a.(*hybridAnalyzer)
+		if !ok {
+			t.Fatalf("expected *hybridAnalyzer, got %T", a)
+		}
+		if h.ollamaModel != "gemma3:4b" {
+			t.Fatalf("ollamaModel = %q, want gemma3:4b", h.ollamaModel)
+		}
+		if h.ollamaURL != "http://127.0.0.1:11434" {
+			t.Fatalf("ollamaURL = %q, want http://127.0.0.1:11434", h.ollamaURL)
+		}
+	})
+
+	t.Run("model without url defaults to localhost", func(t *testing.T) {
+		a := NewWithConfig(Config{OllamaModel: "qwen2.5vl:7b"})
+		h, ok := a.(*hybridAnalyzer)
+		if !ok {
+			t.Fatalf("expected *hybridAnalyzer, got %T", a)
+		}
+		if h.ollamaURL != "http://127.0.0.1:11434" {
+			t.Fatalf("ollamaURL = %q, want http://127.0.0.1:11434", h.ollamaURL)
+		}
+		if h.ollamaModel != "qwen2.5vl:7b" {
+			t.Fatalf("ollamaModel = %q, want qwen2.5vl:7b", h.ollamaModel)
+		}
+	})
+
+	t.Run("invalid ollama url falls back to local-cv", func(t *testing.T) {
+		a := NewWithConfig(Config{OllamaURL: "ftp://127.0.0.1:11434", OllamaModel: "gemma3:4b"})
+		if _, ok := a.(*localCVAnalyzer); !ok {
+			t.Fatalf("expected *localCVAnalyzer for invalid url, got %T", a)
+		}
+	})
+}
+
+func TestOllamaVisionRequestPayloadAndSuccess(t *testing.T) {
+	photoBytes := makeCrackedConcretePNG(t)
+	wantB64 := base64.StdEncoding.EncodeToString(photoBytes)
+
+	t.Run("with photo", func(t *testing.T) {
+		var gotMethod, gotPath string
+		var gotReq ollamaChatRequest
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"message": map[string]any{
+					"role": "assistant",
+					"content": `{
+						"crack_detected": true,
+						"severity": "Moderate",
+						"confidence": 0.87,
+						"crack_coverage_pct": 1.85,
+						"pattern": "Linear / Structural",
+						"suggested_category": "Structural",
+						"suggested_priority": "High",
+						"safety_flag": true,
+						"safety_note": "Monitor beam for active shear cracking.",
+						"summary": "Moderate linear structural crack detected across concrete column face.",
+						"recommendations": [
+							"Measure crack width with a comparator gauge.",
+							"Install tell-tale crack monitors.",
+							"Schedule structural engineer review prior to epoxy injection."
+						]
+					}`,
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		analyzer := NewWithConfig(Config{
+			OllamaURL: srv.URL,
+		})
+		res, err := analyzer.Analyze(context.Background(), model.Defect{
+			Title:       "Column crack",
+			Location:    "Basement B2",
+			Description: "Diagonal fissure on concrete column",
+			Category:    "General",
+			Priority:    "Medium",
+		}, photoBytes, "image/png")
+		if err != nil {
+			t.Fatalf("Analyze via Ollama: %v", err)
+		}
+
+		if gotMethod != http.MethodPost || gotPath != "/api/chat" {
+			t.Fatalf("request = %s %s, want POST /api/chat", gotMethod, gotPath)
+		}
+		if gotReq.Model != "gemma3:4b" {
+			t.Fatalf("model = %q, want gemma3:4b", gotReq.Model)
+		}
+		if gotReq.Stream {
+			t.Fatalf("stream = true, want false")
+		}
+		if gotReq.Format != "json" {
+			t.Fatalf("format = %q, want json", gotReq.Format)
+		}
+		if len(gotReq.Messages) != 1 || gotReq.Messages[0].Role != "user" {
+			t.Fatalf("unexpected messages: %+v", gotReq.Messages)
+		}
+		if len(gotReq.Messages[0].Images) != 1 || gotReq.Messages[0].Images[0] != wantB64 {
+			t.Fatalf("expected 1 base64 image matching photoBytes, got %d images", len(gotReq.Messages[0].Images))
+		}
+
+		if res.Engine != "ollama:gemma3:4b" {
+			t.Fatalf("Engine = %q, want ollama:gemma3:4b", res.Engine)
+		}
+		if !res.CrackDetected {
+			t.Fatalf("expected CrackDetected=true, got %+v", res)
+		}
+		if res.Severity != "Moderate" {
+			t.Fatalf("Severity = %q, want Moderate", res.Severity)
+		}
+		if res.Confidence != 0.87 {
+			t.Fatalf("Confidence = %v, want 0.87", res.Confidence)
+		}
+		if res.CrackCoveragePct != 1.85 {
+			t.Fatalf("CrackCoveragePct = %v, want 1.85", res.CrackCoveragePct)
+		}
+		if res.Pattern != "Linear / Structural" {
+			t.Fatalf("Pattern = %q, want Linear / Structural", res.Pattern)
+		}
+		if res.SuggestedCategory != "Structural" || res.SuggestedPriority != "High" {
+			t.Fatalf("suggestions = (%q, %q), want (Structural, High)", res.SuggestedCategory, res.SuggestedPriority)
+		}
+		if !res.SafetyFlag || res.SafetyNote == "" {
+			t.Fatalf("expected SafetyFlag=true and non-empty SafetyNote, got %+v", res)
+		}
+		if len(res.Recommendations) != 3 {
+			t.Fatalf("len(Recommendations) = %d, want 3", len(res.Recommendations))
+		}
+	})
+
+	t.Run("text-only omits images", func(t *testing.T) {
+		var rawPayload map[string]any
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if err := json.NewDecoder(r.Body).Decode(&rawPayload); err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp := map[string]any{
+				"message": map[string]any{
+					"role": "assistant",
+					"content": `{
+						"crack_detected": false,
+						"severity": "None",
+						"confidence": 0.65,
+						"crack_coverage_pct": 0,
+						"pattern": "Surface Staining / Moisture",
+						"suggested_category": "Plumbing",
+						"suggested_priority": "Medium",
+						"safety_flag": false,
+						"safety_note": "",
+						"summary": "Text-only assessment indicates likely pipe condensation or seepage.",
+						"recommendations": [
+							"Check substrate moisture levels.",
+							"Inspect overhead supply piping.",
+							"Dry area before re-finishing."
+						]
+					}`,
+				},
+			}
+			_ = json.NewEncoder(w).Encode(resp)
+		}))
+		defer srv.Close()
+
+		analyzer := NewWithConfig(Config{
+			OllamaURL:   srv.URL,
+			OllamaModel: "qwen2.5vl:7b",
+		})
+		res, err := analyzer.Analyze(context.Background(), model.Defect{
+			Title:       "Damp ceiling spot",
+			Location:    "Level 02 corridor",
+			Description: "Water staining near riser shaft",
+			Category:    "General",
+			Priority:    "Low",
+		}, nil, "")
+		if err != nil {
+			t.Fatalf("Analyze text-only via Ollama: %v", err)
+		}
+
+		msgs, ok := rawPayload["messages"].([]any)
+		if !ok || len(msgs) != 1 {
+			t.Fatalf("unexpected messages in raw payload: %+v", rawPayload)
+		}
+		msgMap, ok := msgs[0].(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected message object: %T", msgs[0])
+		}
+		if _, hasImages := msgMap["images"]; hasImages {
+			t.Fatalf("expected images field to be omitted for text-only request, got %+v", msgMap["images"])
+		}
+		if res.Engine != "ollama:qwen2.5vl:7b" {
+			t.Fatalf("Engine = %q, want ollama:qwen2.5vl:7b", res.Engine)
+		}
+		if res.CrackDetected {
+			t.Fatalf("expected CrackDetected=false for text-only")
+		}
+		if res.SuggestedCategory != "Plumbing" {
+			t.Fatalf("SuggestedCategory = %q, want Plumbing", res.SuggestedCategory)
+		}
+	})
+}
+
+func TestOllamaVisionPreservesNonConstructionLogoResponse(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		resp := map[string]any{
+			"message": map[string]any{
+				"role": "assistant",
+				"content": `{
+					"crack_detected": false,
+					"severity": "None",
+					"confidence": 0.05,
+					"crack_coverage_pct": 0,
+					"pattern": "Non-construction / Graphic image",
+					"suggested_category": "General",
+					"suggested_priority": "Low",
+					"safety_flag": false,
+					"safety_note": "",
+					"summary": "The uploaded image appears to be a graphic logo rather than a construction surface.",
+					"recommendations": [
+						"Upload a real site inspection photograph of the building surface.",
+						"Avoid uploading logos, icons, or screenshots.",
+						"Include a scale reference when photographing structural defects."
+					]
+				}`,
+			},
+		}
+		_ = json.NewEncoder(w).Encode(resp)
+	}))
+	defer srv.Close()
+
+	analyzer := NewWithConfig(Config{
+		OllamaURL:   srv.URL,
+		OllamaModel: "gemma3:4b",
+	})
+	res, err := analyzer.Analyze(context.Background(), model.Defect{
+		Title:       "Logo upload test",
+		Location:    "Lobby",
+		Description: "Accidental graphic upload",
+		Category:    "General",
+		Priority:    "Medium",
+	}, makeVividLogoPNG(t), "image/png")
+	if err != nil {
+		t.Fatalf("Analyze logo via Ollama: %v", err)
+	}
+	if res.Engine != "ollama:gemma3:4b" {
+		t.Fatalf("Engine = %q, want ollama:gemma3:4b", res.Engine)
+	}
+	if res.CrackDetected {
+		t.Fatalf("expected CrackDetected=false, got %+v", res)
+	}
+	if res.Severity != "None" {
+		t.Fatalf("Severity = %q, want None", res.Severity)
+	}
+	if res.Pattern != "Non-construction / Graphic image" {
+		t.Fatalf("Pattern = %q, want Non-construction / Graphic image", res.Pattern)
+	}
+	if res.Confidence != 0.05 {
+		t.Fatalf("Confidence = %v, want 0.05", res.Confidence)
+	}
+	if res.SafetyFlag {
+		t.Fatalf("expected SafetyFlag=false")
+	}
+}
+
+func TestOllamaVisionFallsBackToLocalCV(t *testing.T) {
+	photoBytes := makeCrackedConcretePNG(t)
+
+	t.Run("http 500 error", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			http.Error(w, "model failed to load", http.StatusInternalServerError)
+		}))
+		defer srv.Close()
+
+		analyzer := NewWithConfig(Config{
+			OllamaURL:   srv.URL,
+			OllamaModel: "gemma3:4b",
+		})
+		res, err := analyzer.Analyze(context.Background(), model.Defect{
+			Title:       "Concrete crack",
+			Location:    "Basement column B4",
+			Description: "Visible dark line on wall face",
+			Category:    "General",
+			Priority:    "Medium",
+		}, photoBytes, "image/png")
+		if err != nil {
+			t.Fatalf("Analyze on Ollama HTTP 500 returned error: %v", err)
+		}
+		if res.Engine != "local-cv" {
+			t.Fatalf("Engine = %q, want local-cv fallback", res.Engine)
+		}
+		if !res.CrackDetected {
+			t.Fatalf("expected local-cv fallback to detect synthetic crack, got %+v", res)
+		}
+	})
+
+	t.Run("unreachable server", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+		closedURL := srv.URL
+		srv.Close()
+
+		analyzer := NewWithConfig(Config{
+			OllamaURL:   closedURL,
+			OllamaModel: "gemma3:4b",
+		})
+		res, err := analyzer.Analyze(context.Background(), model.Defect{
+			Title:       "Concrete crack",
+			Location:    "Basement column B4",
+			Description: "Visible dark line on wall face",
+			Category:    "General",
+			Priority:    "Medium",
+		}, photoBytes, "image/png")
+		if err != nil {
+			t.Fatalf("Analyze on unreachable Ollama returned error: %v", err)
+		}
+		if res.Engine != "local-cv" {
+			t.Fatalf("Engine = %q, want local-cv fallback", res.Engine)
+		}
+		if !res.CrackDetected {
+			t.Fatalf("expected local-cv fallback to detect synthetic crack, got %+v", res)
+		}
+	})
 }

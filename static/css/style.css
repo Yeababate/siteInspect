@@ -35,6 +35,11 @@
   --emerald-border: #a9dfc0;
   --emerald-ink: #166534;
 
+  --teal: #0f766e;
+  --teal-soft: #e6f7f5;
+  --teal-border: #99ddd4;
+  --teal-ink: #115e59;
+
   --amber: #b45309;
   --amber-soft: #fef3da;
   --amber-border: #edd08a;
@@ -121,6 +126,11 @@ html[data-theme="dark"] {
   --emerald-border: rgba(52, 211, 153, 0.34);
   --emerald-ink: #6ee7b7;
 
+  --teal: #2dd4bf;
+  --teal-soft: rgba(45, 212, 191, 0.15);
+  --teal-border: rgba(45, 212, 191, 0.38);
+  --teal-ink: #5eead4;
+
   --amber: #fbbf24;
   --amber-soft: rgba(251, 191, 36, 0.14);
   --amber-border: rgba(251, 191, 36, 0.34);
@@ -198,6 +208,11 @@ html[data-theme="dark"] {
     --emerald-soft: rgba(52, 211, 153, 0.14);
     --emerald-border: rgba(52, 211, 153, 0.34);
     --emerald-ink: #6ee7b7;
+
+    --teal: #2dd4bf;
+    --teal-soft: rgba(45, 212, 191, 0.15);
+    --teal-border: rgba(45, 212, 191, 0.38);
+    --teal-ink: #5eead4;
 
     --amber: #fbbf24;
     --amber-soft: rgba(251, 191, 36, 0.14);
@@ -2285,6 +2300,16 @@ dialog.lightbox-modal::backdrop {
 
 #ai-engine-badge[data-engine="gemini-vision"]::before {
   background: var(--emerald);
+}
+
+#ai-engine-badge[data-engine="ollama"] {
+  border-color: var(--teal-border);
+  background: linear-gradient(135deg, var(--emerald-soft) 0%, var(--teal-soft) 100%);
+  color: var(--teal-ink);
+}
+
+#ai-engine-badge[data-engine="ollama"]::before {
+  background: var(--teal);
 }
 
 .ai-controls {

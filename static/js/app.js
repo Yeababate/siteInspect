@@ -1610,12 +1610,24 @@
 
   function describeAnalysisEngine(rawEngine) {
     const engine = typeof rawEngine === 'string' ? rawEngine.trim() : '';
-    if (engine.startsWith('gemini-vision')) {
+    if (engine === 'ollama' || engine.startsWith('ollama:')) {
+      const colonIdx = engine.indexOf(':');
+      const model = colonIdx >= 0 ? engine.slice(colonIdx + 1).trim() : '';
+      const label = model ? 'Ollama Vision · ' + model : 'Ollama Vision';
+      return {
+        engineKey: 'ollama',
+        kind: 'ollama',
+        badgeText: label,
+        noteLabel: label,
+      };
+    }
+    if (engine === 'gemini-vision' || engine.startsWith('gemini-vision:')) {
       const colonIdx = engine.indexOf(':');
       const model = colonIdx >= 0 ? engine.slice(colonIdx + 1).trim() : '';
       const label = model ? 'Gemini Vision · ' + model : 'Gemini Vision';
       return {
         engineKey: 'gemini-vision',
+        kind: 'gemini-vision',
         badgeText: label,
         noteLabel: label,
       };
@@ -1623,12 +1635,14 @@
     if (!engine || engine === 'local-cv') {
       return {
         engineKey: 'local-cv',
-        badgeText: 'Offline CV (set GEMINI_API_KEY for AI Vision)',
+        kind: 'local-cv',
+        badgeText: 'Offline CV (set OLLAMA_MODEL or GEMINI_API_KEY for AI Vision)',
         noteLabel: 'Offline CV',
       };
     }
     return {
       engineKey: engine,
+      kind: engine,
       badgeText: engine,
       noteLabel: engine,
     };

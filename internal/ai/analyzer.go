@@ -25,8 +25,19 @@ import (
 const (
 	defaultGeminiModel = "gemini-2.5-pro"
 	geminiTimeout      = 15 * time.Second
+	defaultOllamaURL   = "http://127.0.0.1:11434"
+	defaultOllamaModel = "gemma3:4b"
+	ollamaTimeout      = 60 * time.Second
 	maxAnalysisDim     = 256
 )
+
+// Config configures optional vision AI providers for the Analyzer.
+type Config struct {
+	GeminiAPIKey string
+	GeminiModel  string
+	OllamaURL    string
+	OllamaModel  string
+}
 
 // Analyzer evaluates a defect and optional photo to detect surface cracking
 // and generate trade-specific remediation recommendations.
@@ -37,36 +48,90 @@ type Analyzer interface {
 // New returns an Analyzer backed by the pure-Go offline local-cv engine,
 // optionally attempting Gemini Vision first when apiKey is non-empty.
 func New(apiKey, modelName string) Analyzer {
-	apiKey = strings.TrimSpace(apiKey)
-	modelName = strings.TrimSpace(modelName)
+	return NewWithConfig(Config{
+		GeminiAPIKey: apiKey,
+		GeminiModel:  modelName,
+	})
+}
+
+// NewWithConfig returns an Analyzer that attempts Gemini Vision (if configured),
+// then Ollama Vision (if configured with a valid http/https URL), and falls back
+// to the pure-Go offline local-cv engine.
+func NewWithConfig(cfg Config) Analyzer {
+	apiKey := strings.TrimSpace(cfg.GeminiAPIKey)
+	modelName := strings.TrimSpace(cfg.GeminiModel)
 	if modelName == "" {
 		modelName = defaultGeminiModel
 	}
+
+	ollamaURL := strings.TrimRight(strings.TrimSpace(cfg.OllamaURL), "/")
+	ollamaModel := strings.TrimSpace(cfg.OllamaModel)
+	if ollamaURL != "" && ollamaModel == "" {
+		ollamaModel = defaultOllamaModel
+	}
+	if ollamaModel != "" && ollamaURL == "" {
+		ollamaURL = defaultOllamaURL
+	}
+	if ollamaURL != "" && !isValidHTTPURL(ollamaURL) {
+		slog.Warn("ignoring invalid ollama url", "url", ollamaURL)
+		ollamaURL = ""
+		ollamaModel = ""
+	}
+
 	local := &localCVAnalyzer{}
-	if apiKey == "" {
+	if apiKey == "" && ollamaModel == "" {
 		return local
 	}
 	return &hybridAnalyzer{
-		apiKey:    apiKey,
-		modelName: modelName,
-		client:    &http.Client{Timeout: geminiTimeout},
-		fallback:  local,
+		apiKey:       apiKey,
+		modelName:    modelName,
+		client:       &http.Client{Timeout: geminiTimeout},
+		ollamaURL:    ollamaURL,
+		ollamaModel:  ollamaModel,
+		ollamaClient: &http.Client{Timeout: ollamaTimeout},
+		fallback:     local,
 	}
+}
+
+func isValidHTTPURL(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return false
+	}
+	return (u.Scheme == "http" || u.Scheme == "https") && u.Host != ""
 }
 
 type hybridAnalyzer struct {
-	apiKey    string
-	modelName string
-	client    *http.Client
-	fallback  *localCVAnalyzer
+	apiKey       string
+	modelName    string
+	client       *http.Client
+	ollamaURL    string
+	ollamaModel  string
+	ollamaClient *http.Client
+	fallback     *localCVAnalyzer
 }
 
 func (h *hybridAnalyzer) Analyze(ctx context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
-	analysis, err := h.analyzeGemini(ctx, defect, photoData, contentType)
-	if err == nil {
-		return analysis, nil
+	if h.apiKey != "" {
+		analysis, err := h.analyzeGemini(ctx, defect, photoData, contentType)
+		if err == nil {
+			return analysis, nil
+		}
+		if h.ollamaModel != "" && isValidHTTPURL(h.ollamaURL) {
+			slog.Warn("gemini vision analysis failed; falling back to ollama", "error", err)
+		} else {
+			slog.Warn("gemini vision analysis failed; falling back to local-cv", "error", err)
+		}
 	}
-	slog.Warn("gemini vision analysis failed; falling back to local-cv", "error", err)
+
+	if h.ollamaModel != "" && isValidHTTPURL(h.ollamaURL) {
+		analysis, err := h.analyzeOllama(ctx, defect, photoData, contentType)
+		if err == nil {
+			return analysis, nil
+		}
+		slog.Warn("ollama vision analysis failed; falling back to local-cv", "error", err)
+	}
+
 	return h.fallback.Analyze(ctx, defect, photoData, contentType)
 }
 
@@ -104,7 +169,7 @@ type geminiResponse struct {
 	} `json:"candidates"`
 }
 
-type geminiAnalysisPayload struct {
+type visionAnalysisPayload struct {
 	CrackDetected     bool     `json:"crack_detected"`
 	Severity          string   `json:"severity"`
 	Confidence        float64  `json:"confidence"`
@@ -118,11 +183,30 @@ type geminiAnalysisPayload struct {
 	Recommendations   []string `json:"recommendations"`
 }
 
+type ollamaChatRequest struct {
+	Model    string              `json:"model"`
+	Stream   bool                `json:"stream"`
+	Format   string              `json:"format"`
+	Messages []ollamaChatMessage `json:"messages"`
+}
+
+type ollamaChatMessage struct {
+	Role    string   `json:"role"`
+	Content string   `json:"content"`
+	Images  []string `json:"images,omitempty"`
+}
+
+type ollamaChatResponse struct {
+	Message struct {
+		Content string `json:"content"`
+	} `json:"message"`
+}
+
 func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
 	reqCtx, cancel := context.WithTimeout(ctx, geminiTimeout)
 	defer cancel()
 
-	prompt := buildGeminiPrompt(defect, len(photoData) > 0)
+	prompt := buildVisionPrompt(defect, len(photoData) > 0)
 	parts := []geminiPart{{Text: prompt}}
 	if len(photoData) > 0 && contentType != "" {
 		parts = append(parts, geminiPart{
@@ -179,28 +263,83 @@ func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect,
 		return model.Analysis{}, errors.New("gemini returned no candidates")
 	}
 
-	text := strings.TrimSpace(gResp.Candidates[0].Content.Parts[0].Text)
-	text = stripCodeFences(text)
-	var parsed geminiAnalysisPayload
-	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
-		return model.Analysis{}, fmt.Errorf("decode gemini json payload: %w", err)
+	return parseVisionAnalysis(gResp.Candidates[0].Content.Parts[0].Text, defect, "gemini-vision:"+h.modelName)
+}
+
+func (h *hybridAnalyzer) analyzeOllama(ctx context.Context, defect model.Defect, photoData []byte, _ string) (model.Analysis, error) {
+	reqCtx, cancel := context.WithTimeout(ctx, ollamaTimeout)
+	defer cancel()
+
+	prompt := buildVisionPrompt(defect, len(photoData) > 0)
+	msg := ollamaChatMessage{
+		Role:    "user",
+		Content: prompt,
 	}
-	if strings.TrimSpace(parsed.Summary) == "" {
-		return model.Analysis{}, errors.New("gemini returned empty summary")
+	if len(photoData) > 0 {
+		msg.Images = []string{base64.StdEncoding.EncodeToString(photoData)}
 	}
 
-	recs := cleanRecommendations(parsed.Recommendations)
-	if len(recs) == 0 {
-		recs = buildRecommendations(
-			normalizeCategory(parsed.SuggestedCategory, defect.Category),
-			parsed.CrackDetected,
-			normalizeSeverity(parsed.Severity, parsed.CrackDetected),
-			parsed.Pattern,
-			parsed.SafetyFlag,
-		)
+	payload := ollamaChatRequest{
+		Model:    h.ollamaModel,
+		Stream:   false,
+		Format:   "json",
+		Messages: []ollamaChatMessage{msg},
+	}
+	body, err := json.Marshal(payload)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+
+	endpoint := strings.TrimRight(h.ollamaURL, "/") + "/api/chat"
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	client := h.ollamaClient
+	if client == nil {
+		client = &http.Client{Timeout: ollamaTimeout}
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return model.Analysis{}, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		return model.Analysis{}, fmt.Errorf("ollama api returned status %d", resp.StatusCode)
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return model.Analysis{}, err
+	}
+
+	var oResp ollamaChatResponse
+	if err := json.Unmarshal(raw, &oResp); err != nil {
+		return model.Analysis{}, fmt.Errorf("decode ollama response: %w", err)
+	}
+	if strings.TrimSpace(oResp.Message.Content) == "" {
+		return model.Analysis{}, errors.New("ollama returned empty message content")
+	}
+
+	return parseVisionAnalysis(oResp.Message.Content, defect, "ollama:"+h.ollamaModel)
+}
+
+func parseVisionAnalysis(rawText string, defect model.Defect, engine string) (model.Analysis, error) {
+	text := stripCodeFences(strings.TrimSpace(rawText))
+	var parsed visionAnalysisPayload
+	if err := json.Unmarshal([]byte(text), &parsed); err != nil {
+		return model.Analysis{}, fmt.Errorf("decode vision json payload: %w", err)
+	}
+	if strings.TrimSpace(parsed.Summary) == "" {
+		return model.Analysis{}, errors.New("vision model returned empty summary")
 	}
 
 	severity := normalizeSeverity(parsed.Severity, parsed.CrackDetected)
+	suggestedCategory := normalizeCategory(parsed.SuggestedCategory, defect.Category)
+	suggestedPriority := normalizePriority(parsed.SuggestedPriority, defect.Priority)
 	pattern := strings.TrimSpace(parsed.Pattern)
 	if pattern == "" {
 		if parsed.CrackDetected {
@@ -210,15 +349,26 @@ func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect,
 		}
 	}
 
+	recs := cleanRecommendations(parsed.Recommendations)
+	if len(recs) == 0 {
+		recs = buildRecommendations(
+			suggestedCategory,
+			parsed.CrackDetected,
+			severity,
+			pattern,
+			parsed.SafetyFlag,
+		)
+	}
+
 	return model.Analysis{
-		Engine:            "gemini-vision:" + h.modelName,
+		Engine:            engine,
 		CrackDetected:     parsed.CrackDetected,
 		Severity:          severity,
 		Confidence:        round2(clamp(parsed.Confidence, 0, 1)),
 		CrackCoveragePct:  round2(clamp(parsed.CrackCoveragePct, 0, 100)),
 		Pattern:           pattern,
-		SuggestedCategory: normalizeCategory(parsed.SuggestedCategory, defect.Category),
-		SuggestedPriority: normalizePriority(parsed.SuggestedPriority, defect.Priority),
+		SuggestedCategory: suggestedCategory,
+		SuggestedPriority: suggestedPriority,
 		SafetyFlag:        parsed.SafetyFlag,
 		SafetyNote:        strings.TrimSpace(parsed.SafetyNote),
 		Summary:           strings.TrimSpace(parsed.Summary),
@@ -227,14 +377,18 @@ func (h *hybridAnalyzer) analyzeGemini(ctx context.Context, defect model.Defect,
 }
 
 func buildGeminiPrompt(defect model.Defect, hasPhoto bool) string {
+	return buildVisionPrompt(defect, hasPhoto)
+}
+
+func buildVisionPrompt(defect model.Defect, hasPhoto bool) string {
 	var b strings.Builder
-	b.WriteString("You are a construction site inspection AI specializing in structural crack detection and defect remediation.\n")
+	b.WriteString("You are a construction site inspection AI specializing in structural crack detection and general building defect remediation (including cracks, water damage, mold, rust/corrosion, concrete spalling, exposed wiring, and site safety hazards).\n")
 	if hasPhoto {
 		b.WriteString("FIRST, verify whether the attached image depicts a real construction or building surface, structure, or installation.\n")
 		b.WriteString("If the image is a logo, graphic, illustration, screenshot, text, or non-construction object, you MUST return:\n")
 		b.WriteString(`- "crack_detected": false, "severity": "None", "confidence": 0.05 (must be <= 0.15), "crack_coverage_pct": 0, "pattern": "Non-construction / Graphic image", "safety_flag": false, "safety_note": ""` + "\n")
 		b.WriteString("and explain in \"summary\" that the uploaded image does not appear to be a construction surface.\n")
-		b.WriteString("Otherwise, analyze the attached site inspection photo together with the defect metadata.\n")
+		b.WriteString("Otherwise, analyze the attached site inspection photo together with the defect metadata for structural cracks AND any other visible construction defects (water damage, moisture/mold, rust, spalling, exposed wiring, or safety hazards).\n")
 	} else {
 		b.WriteString("No photo is attached; provide a text-only engineering assessment based on the defect metadata (set crack_detected=false and crack_coverage_pct=0).\n")
 	}

@@ -46,7 +46,18 @@ func run() error {
 	}
 	defer repo.Close()
 	uploadsDir := env("UPLOADS_DIR", "uploads")
-	analyzer := ai.New(os.Getenv("GEMINI_API_KEY"), env("GEMINI_MODEL", "gemini-2.5-pro"))
+	ollamaURL := strings.TrimSpace(os.Getenv("OLLAMA_URL"))
+	ollamaModel := strings.TrimSpace(os.Getenv("OLLAMA_MODEL"))
+	effectiveOllamaModel := ollamaModel
+	if ollamaURL != "" && effectiveOllamaModel == "" {
+		effectiveOllamaModel = "gemma3:4b"
+	}
+	analyzer := ai.NewWithConfig(ai.Config{
+		GeminiAPIKey: os.Getenv("GEMINI_API_KEY"),
+		GeminiModel:  env("GEMINI_MODEL", "gemini-2.5-pro"),
+		OllamaURL:    ollamaURL,
+		OllamaModel:  ollamaModel,
+	})
 	defects := service.NewWithDeps(repo, uploadsDir, analyzer)
 	pages, err := handler.New(defects, "templates")
 	if err != nil {
@@ -73,7 +84,7 @@ func run() error {
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      15 * time.Second,
+		WriteTimeout:      75 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 * 1024,
 	}
@@ -94,7 +105,7 @@ func run() error {
 			server.Close()
 		}
 	}()
-	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "authentication", password != "", "ai_vision", os.Getenv("GEMINI_API_KEY") != "")
+	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "authentication", password != "", "ai_vision", os.Getenv("GEMINI_API_KEY") != "" || effectiveOllamaModel != "", "ollama_model", effectiveOllamaModel)
 	err = server.Serve(listener)
 	stop()
 	<-finished
