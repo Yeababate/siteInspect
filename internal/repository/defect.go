@@ -224,6 +224,44 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if version < 4 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE defect_photos_v4 (
+			id INTEGER PRIMARY KEY,
+			defect_id INTEGER NOT NULL REFERENCES defects(id) ON DELETE CASCADE,
+			storage_name TEXT NOT NULL UNIQUE,
+			original_name TEXT NOT NULL,
+			content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+			size_bytes INTEGER NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 20971520),
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO defect_photos_v4 (id, defect_id, storage_name, original_name, content_type, size_bytes, created_at)
+			SELECT id, defect_id, storage_name, original_name, content_type, size_bytes, created_at FROM defect_photos`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE defect_photos`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE defect_photos_v4 RENAME TO defect_photos`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defect_photos_defect_id ON defect_photos(defect_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 4"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

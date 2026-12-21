@@ -2,7 +2,7 @@
   'use strict';
 
   const STATUSES = ['Open', 'In progress', 'Resolved'];
-  const MAX_PHOTO_BYTES = 5 * 1024 * 1024;
+  const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
   const ALLOWED_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
   const THEME_STORAGE_KEY = 'siteinspect-theme';
   const VIEW_STORAGE_KEY = 'siteinspect-view';
@@ -305,7 +305,7 @@
       return (file.name || 'File') + ' is empty.';
     }
     if (file.size > MAX_PHOTO_BYTES) {
-      return (file.name || 'File') + ' exceeds the 5 MiB size limit.';
+      return (file.name || 'File') + ' exceeds the 20 MiB size limit.';
     }
     return null;
   }

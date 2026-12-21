@@ -362,7 +362,7 @@ func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
 		}
 	})
 
-	t.Run("photo upload body limit allows >8 KiB and caps at 5 MiB + 64 KiB", func(t *testing.T) {
+	t.Run("photo upload body limit allows >8 KiB and caps at 20 MiB + 64 KiB", func(t *testing.T) {
 		var lastMaxBytes bool
 		h, cookie := newHandler(func(r *http.Request) int {
 			_, err := io.ReadAll(r.Body)
@@ -386,8 +386,8 @@ func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
 			t.Fatalf("16 KiB photo upload got status=%d maxBytes=%v, want 204/false", rr16.Code, lastMaxBytes)
 		}
 
-		// 5 MiB + 64 KiB + 1 byte triggers MaxBytesError.
-		over := make([]byte, 5*1024*1024+64*1024+1)
+		// 20 MiB + 64 KiB + 1 byte triggers MaxBytesError.
+		over := make([]byte, 20*1024*1024+64*1024+1)
 		reqOver := httptest.NewRequest(http.MethodPost, origin+"/api/defects/1/photos", bytes.NewReader(over))
 		reqOver.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
 		reqOver.Header.Set("Origin", origin)

@@ -746,13 +746,13 @@ func TestAPIPhotosUploadStreamDeleteAndDefectCleanup(t *testing.T) {
 	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/2/photos/1", ""), http.StatusNotFound, "not_found")
 	assertAPIError(t, env.doJSON(http.MethodDelete, "/api/defects/2/photos/1", ""), http.StatusNotFound, "not_found")
 
-	// Reject wrong Content-Type (415), invalid MIME / empty file (422), oversized file >5 MiB (413).
+	// Reject wrong Content-Type (415), invalid MIME / empty file (422), oversized file >20 MiB (413).
 	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/photos", `{}`), http.StatusUnsupportedMediaType, "unsupported_media_type")
 	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "xss.svg", []byte(`<svg xmlns="http://www.w3.org/2000/svg"></svg>`)), http.StatusUnprocessableEntity, "validation_error")
 	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "empty.jpg", nil), http.StatusUnprocessableEntity, "validation_error")
-	over5MB := make([]byte, 5*1024*1024+1)
-	copy(over5MB, jpegBytes)
-	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "big.jpg", over5MB), http.StatusRequestEntityTooLarge, "payload_too_large")
+	over20MB := make([]byte, 20*1024*1024+1)
+	copy(over20MB, jpegBytes)
+	assertAPIError(t, env.doMultipart(t, "/api/defects/1/photos", "photo", "big.jpg", over20MB), http.StatusRequestEntityTooLarge, "payload_too_large")
 
 	// Delete single photo -> 204 and file removed from disk (2 files remain: photo 2 and photo 3).
 	delPhoto := env.doJSON(http.MethodDelete, "/api/defects/1/photos/1", "")

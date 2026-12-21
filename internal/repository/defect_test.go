@@ -25,8 +25,8 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 
 	cols := testTableColumns(t, repo.db, "defects")
@@ -92,9 +92,9 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
+	if version != 4 {
 		repo.Close()
-		t.Fatalf("user_version = %d, want 3", version)
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 
 	ctx := context.Background()
@@ -463,8 +463,8 @@ PRAGMA user_version = 1;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 
 	d, err := repo.GetByID(context.Background(), 1)
@@ -793,8 +793,8 @@ PRAGMA user_version = 2;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 3 {
-		t.Fatalf("user_version = %d, want 3", version)
+	if version != 4 {
+		t.Fatalf("user_version = %d, want 4", version)
 	}
 
 	if !testTableExists(t, repo.db, "defect_analyses") {

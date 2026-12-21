@@ -140,7 +140,7 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 						writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data")
 						return
 					}
-					r.Body = http.MaxBytesReader(w, r.Body, 5*1024*1024+64*1024)
+					r.Body = http.MaxBytesReader(w, r.Body, 20*1024*1024+64*1024)
 				} else {
 					if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
 						contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))

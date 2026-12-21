@@ -354,7 +354,7 @@ func (a *API) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 	if err := r.ParseMultipartForm(service.MaxPhotoBytes); err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Photo exceeds 5 MiB limit")
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Photo exceeds 20 MiB limit")
 			return
 		}
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid multipart form")
@@ -374,7 +374,7 @@ func (a *API) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		var tooLarge *http.MaxBytesError
 		if errors.As(err, &tooLarge) {
-			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Photo exceeds 5 MiB limit")
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Photo exceeds 20 MiB limit")
 			return
 		}
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Unable to read photo upload")
@@ -387,7 +387,7 @@ func (a *API) uploadPhoto(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if errors.Is(err, service.ErrValidation) {
-		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Photo must be a valid JPEG, PNG, or WebP image (1 byte to 5 MiB)")
+		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Photo must be a valid JPEG, PNG, or WebP image (1 byte to 20 MiB)")
 		return
 	}
 	if errors.Is(err, service.ErrNotFound) {

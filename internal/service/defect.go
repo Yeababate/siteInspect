@@ -20,14 +20,14 @@ import (
 	"siteinspect/internal/repository"
 )
 
-const MaxPhotoBytes = 5 * 1024 * 1024
+const MaxPhotoBytes = 20 * 1024 * 1024
 
 var (
 	ErrValidation    = errors.New("Enter valid defect details. Title and location must be 1–160 characters, description up to 1000 characters, valid priority/category/assignee/due date, and no control characters.")
 	ErrNotFound      = repository.ErrNotFound
 	ErrInvalidFilter = errors.New("Invalid filter parameters.")
 	ErrEmptyUpdate   = errors.New("Provide at least one field to update.")
-	ErrFileTooLarge  = errors.New("Photo exceeds the 5 MiB size limit.")
+	ErrFileTooLarge  = errors.New("Photo exceeds the 20 MiB size limit.")
 )
 
 type DefectService struct {

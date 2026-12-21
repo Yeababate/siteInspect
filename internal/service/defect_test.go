@@ -711,8 +711,8 @@ func TestServicePhotosLifecycleAndValidation(t *testing.T) {
 		}
 	}
 
-	// > 5 MiB returns ErrFileTooLarge.
-	oversized := make([]byte, 5*1024*1024+1)
+	// > 20 MiB returns ErrFileTooLarge.
+	oversized := make([]byte, 20*1024*1024+1)
 	copy(oversized, jpegBytes)
 	if _, err := svc.AddPhoto(ctx, int(id1), "huge.jpg", oversized); !errors.Is(err, ErrFileTooLarge) {
 		t.Fatalf("oversized photo err = %v, want ErrFileTooLarge", err)
