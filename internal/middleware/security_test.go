@@ -13,19 +13,18 @@ import (
 	"testing"
 )
 
-func TestAuthenticationHostHeadersAndRecovery(t *testing.T) {
+func TestHostHeadersAndRecovery(t *testing.T) {
 	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == "/panic" {
 			panic("boom")
 		}
 		w.Write([]byte("ok"))
-	}), "https://example.com", "inspector", "long-development-password")
+	}), "https://example.com")
 	for _, tc := range []struct {
-		host, path, password string
-		status               int
-	}{{"example.com", "/", "", 401}, {"evil.com", "/", "long-development-password", 400}, {"example.com", "/", "wrong", 401}, {"example.com", "/", "long-development-password", 200}, {"example.com", "/panic", "long-development-password", 500}} {
+		host, path string
+		status     int
+	}{{"evil.com", "/", 400}, {"example.com", "/", 200}, {"example.com", "/panic", 500}} {
 		req := httptest.NewRequest("GET", "https://"+tc.host+tc.path, nil)
-		req.SetBasicAuth("inspector", tc.password)
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, req)
 		if rr.Code != tc.status {
@@ -44,7 +43,7 @@ func TestAuthenticationHostHeadersAndRecovery(t *testing.T) {
 }
 
 func TestForgeryAndRateLimit(t *testing.T) {
-	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), "http://example.com", "", "")
+	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(204) }), "http://example.com")
 	for i := 0; i < 21; i++ {
 		form := url.Values{"csrf_token": {"forged"}}
 		req := httptest.NewRequest("POST", "http://example.com/defects", strings.NewReader(form.Encode()))
@@ -67,7 +66,7 @@ func TestLogsExcludeQueryAndCredentials(t *testing.T) {
 	old := slog.Default()
 	defer slog.SetDefault(old)
 	slog.SetDefault(slog.New(slog.NewJSONHandler(&buffer, nil)))
-	h := Security(http.NotFoundHandler(), "http://example.com", "", "")
+	h := Security(http.NotFoundHandler(), "http://example.com")
 	req := httptest.NewRequest("GET", "http://example.com/missing?password=secret", nil)
 	req.SetBasicAuth("user", "secret")
 	rr := httptest.NewRecorder()
@@ -83,7 +82,7 @@ func TestFormOriginPolicy(t *testing.T) {
 	const origin = "http://example.com"
 	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), origin, "", "")
+	}), origin)
 	page := httptest.NewRecorder()
 	h.ServeHTTP(page, httptest.NewRequest("GET", origin+"/defects", nil))
 	if got := page.Header().Get("Referrer-Policy"); got != "same-origin" {
@@ -136,37 +135,29 @@ func assertMiddlewareJSONError(t *testing.T, rr *httptest.ResponseRecorder, want
 func TestCSPHeaderIncludesScriptAndConnectSelf(t *testing.T) {
 	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
-	}), "http://example.com", "", "")
+	}), "http://example.com")
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://example.com/", nil))
-	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
+	want := "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'"
 	if got := rr.Header().Get("Content-Security-Policy"); got != want {
 		t.Fatalf("CSP = %q, want %q", got, want)
 	}
 }
 
-func TestAPISecurityHostAuthOriginCSRFContentType(t *testing.T) {
+func TestAPISecurityHostOriginCSRFContentType(t *testing.T) {
 	const origin = "https://example.com"
-	const pass = "long-development-password"
 	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
-	}), origin, "inspector", pass)
+	}), origin)
 
 	// Host mismatch -> 400 JSON.
 	req := httptest.NewRequest(http.MethodGet, "https://evil.com/api/defects", nil)
-	req.SetBasicAuth("inspector", pass)
 	rr := httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	assertMiddlewareJSONError(t, rr, http.StatusBadRequest, "bad_request")
 
-	// Missing auth -> 401 JSON.
-	rr = httptest.NewRecorder()
-	h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, origin+"/api/defects", nil))
-	assertMiddlewareJSONError(t, rr, http.StatusUnauthorized, "unauthorized")
-
 	// Valid GET sets CSRF cookie.
 	req = httptest.NewRequest(http.MethodGet, origin+"/api/defects", nil)
-	req.SetBasicAuth("inspector", pass)
 	rr = httptest.NewRecorder()
 	h.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNoContent {
@@ -180,7 +171,6 @@ func TestAPISecurityHostAuthOriginCSRFContentType(t *testing.T) {
 			body = strings.NewReader(`{"title":"test"}`)
 		}
 		r := httptest.NewRequest(method, origin+target, body)
-		r.SetBasicAuth("inspector", pass)
 		if ct != "" {
 			r.Header.Set("Content-Type", ct)
 		}
@@ -244,7 +234,7 @@ func TestAPIBodyLimitRateLimitAndPanicRecovery(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
-		}), origin, "", "")
+		}), origin)
 
 		get := httptest.NewRecorder()
 		h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, origin+"/api/summary", nil))
@@ -265,7 +255,7 @@ func TestAPIBodyLimitRateLimitAndPanicRecovery(t *testing.T) {
 	t.Run("rate limit returns 429 JSON", func(t *testing.T) {
 		h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(http.StatusNoContent)
-		}), origin, "", "")
+		}), origin)
 
 		for i := 0; i < 21; i++ {
 			req := httptest.NewRequest(http.MethodPost, origin+"/api/defects", strings.NewReader(`{}`))
@@ -288,7 +278,7 @@ func TestAPIBodyLimitRateLimitAndPanicRecovery(t *testing.T) {
 	t.Run("panic recovery returns 500 JSON on /api/", func(t *testing.T) {
 		h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			panic("api boom")
-		}), origin, "", "")
+		}), origin)
 		rr := httptest.NewRecorder()
 		h.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, origin+"/api/panic", nil))
 		assertMiddlewareJSONError(t, rr, http.StatusInternalServerError, "internal_error")
@@ -305,7 +295,7 @@ func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
 				return
 			}
 			w.WriteHeader(http.StatusNoContent)
-		}), origin, "", "")
+		}), origin)
 		get := httptest.NewRecorder()
 		h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, origin+"/api/summary", nil))
 		return h, get.Result().Cookies()[0]
@@ -397,6 +387,62 @@ func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
 		h.ServeHTTP(rrOver, reqOver)
 		if rrOver.Code != http.StatusRequestEntityTooLarge || !lastMaxBytes {
 			t.Fatalf("oversized photo upload got status=%d maxBytes=%v, want 413/true", rrOver.Code, lastMaxBytes)
+		}
+	})
+
+	t.Run("floor plan upload enforces CSRF, multipart Content-Type, and 25 MiB limit", func(t *testing.T) {
+		var lastMaxBytes bool
+		h, cookie := newHandler(func(r *http.Request) int {
+			_, err := io.ReadAll(r.Body)
+			var tooLarge *http.MaxBytesError
+			lastMaxBytes = errors.As(err, &tooLarge)
+			if lastMaxBytes {
+				return http.StatusRequestEntityTooLarge
+			}
+			return http.StatusNoContent
+		})
+
+		// Missing CSRF -> 403.
+		reqNoCSRF := httptest.NewRequest(http.MethodPost, origin+"/api/floor-plans", strings.NewReader("body"))
+		reqNoCSRF.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		reqNoCSRF.Header.Set("Origin", origin)
+		reqNoCSRF.AddCookie(cookie)
+		rrNoCSRF := httptest.NewRecorder()
+		h.ServeHTTP(rrNoCSRF, reqNoCSRF)
+		assertMiddlewareJSONError(t, rrNoCSRF, http.StatusForbidden, "forbidden")
+
+		// Wrong Content-Type -> 415.
+		reqWrongCT := httptest.NewRequest(http.MethodPost, origin+"/api/floor-plans", strings.NewReader("{}"))
+		reqWrongCT.Header.Set("Content-Type", "application/json")
+		reqWrongCT.Header.Set("Origin", origin)
+		reqWrongCT.Header.Set("X-CSRF-Token", cookie.Value)
+		reqWrongCT.AddCookie(cookie)
+		rrWrongCT := httptest.NewRecorder()
+		h.ServeHTTP(rrWrongCT, reqWrongCT)
+		assertMiddlewareJSONError(t, rrWrongCT, http.StatusUnsupportedMediaType, "unsupported_media_type")
+
+		// 16 KiB multipart upload passes.
+		reqOK := httptest.NewRequest(http.MethodPost, origin+"/api/floor-plans", bytes.NewReader(make([]byte, 16*1024)))
+		reqOK.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		reqOK.Header.Set("Origin", origin)
+		reqOK.Header.Set("X-CSRF-Token", cookie.Value)
+		reqOK.AddCookie(cookie)
+		rrOK := httptest.NewRecorder()
+		h.ServeHTTP(rrOK, reqOK)
+		if rrOK.Code != http.StatusNoContent || lastMaxBytes {
+			t.Fatalf("valid floor plan upload got status=%d maxBytes=%v, want 204/false", rrOK.Code, lastMaxBytes)
+		}
+
+		// 25 MiB + 64 KiB + 1 byte triggers MaxBytesError.
+		reqOver := httptest.NewRequest(http.MethodPost, origin+"/api/floor-plans", bytes.NewReader(make([]byte, 25*1024*1024+64*1024+1)))
+		reqOver.Header.Set("Content-Type", "multipart/form-data; boundary=abc")
+		reqOver.Header.Set("Origin", origin)
+		reqOver.Header.Set("X-CSRF-Token", cookie.Value)
+		reqOver.AddCookie(cookie)
+		rrOver := httptest.NewRecorder()
+		h.ServeHTTP(rrOver, reqOver)
+		if rrOver.Code != http.StatusRequestEntityTooLarge || !lastMaxBytes {
+			t.Fatalf("oversized floor plan upload got status=%d maxBytes=%v, want 413/true", rrOver.Code, lastMaxBytes)
 		}
 	})
 }

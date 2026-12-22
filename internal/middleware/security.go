@@ -5,7 +5,6 @@ import (
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
-	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -24,12 +23,18 @@ func isAPIPath(path string) bool {
 	return path == "/api" || strings.HasPrefix(path, "/api/")
 }
 
-func isPhotoUploadRoute(method, path string) bool {
+func multipartUploadLimit(method, path string) (int64, bool) {
 	if method != http.MethodPost || !strings.HasPrefix(path, "/") {
-		return false
+		return 0, false
+	}
+	if path == "/api/floor-plans" {
+		return 25*1024*1024 + 64*1024, true
 	}
 	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
-	return len(parts) == 4 && parts[0] == "api" && parts[1] == "defects" && parts[2] != "" && parts[3] == "photos"
+	if len(parts) == 4 && parts[0] == "api" && parts[1] == "defects" && parts[2] != "" && parts[3] == "photos" {
+		return 20*1024*1024 + 64*1024, true
+	}
+	return 0, false
 }
 
 func writeError(w http.ResponseWriter, r *http.Request, status int, code, message string) {
@@ -48,9 +53,9 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 }
 
 // Security is constructed once; its CSRF signing key rotates on server restart.
-// All requests pass host checks, authentication (when enabled), browser security
-// headers and logging. POSTs also pass origin, size, rate and CSRF checks.
-func Security(next http.Handler, origin, username, password string) http.Handler {
+// All requests pass host checks, browser security headers and logging.
+// Unsafe methods also pass origin, size, rate and CSRF checks.
+func Security(next http.Handler, origin string) http.Handler {
 	key := make([]byte, 32)
 	if _, err := rand.Read(key); err != nil {
 		panic("unable to initialize CSRF signing key")
@@ -98,18 +103,6 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 			writeError(w, r, http.StatusBadRequest, "bad_request", "Invalid host")
 			return
 		}
-		if password != "" {
-			user, pass, ok := r.BasicAuth()
-			userHash, passHash := sha256.Sum256([]byte(user)), sha256.Sum256([]byte(pass))
-			expectedUser, expectedPass := sha256.Sum256([]byte(username)), sha256.Sum256([]byte(password))
-			userOK := subtle.ConstantTimeCompare(userHash[:], expectedUser[:])
-			passOK := subtle.ConstantTimeCompare(passHash[:], expectedPass[:])
-			if !ok || userOK&passOK != 1 {
-				w.Header().Set("WWW-Authenticate", `Basic realm="SiteInspect", charset="UTF-8"`)
-				writeError(w, r, http.StatusUnauthorized, "unauthorized", "Authentication required")
-				return
-			}
-		}
 		token := ""
 		if cookie, err := r.Cookie(cookieName); err == nil && valid(cookie.Value) {
 			token = cookie.Value
@@ -134,19 +127,23 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 					writeError(w, r, http.StatusForbidden, "forbidden", "Invalid or missing CSRF token")
 					return
 				}
-				if isPhotoUploadRoute(r.Method, r.URL.Path) {
+				if limit, ok := multipartUploadLimit(r.Method, r.URL.Path); ok {
 					contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 					if err != nil || contentType != "multipart/form-data" {
 						writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data")
 						return
 					}
-					r.Body = http.MaxBytesReader(w, r.Body, 20*1024*1024+64*1024)
+					r.Body = http.MaxBytesReader(w, r.Body, limit)
 				} else {
 					if r.Method == http.MethodPost || r.Method == http.MethodPatch || r.Method == http.MethodPut {
-						contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
-						if err != nil || contentType != "application/json" {
-							writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
-							return
+						rawCT := strings.TrimSpace(r.Header.Get("Content-Type"))
+						allowEmptyBody := r.Method == http.MethodPost && r.URL.Path == "/api/auth/logout" && rawCT == ""
+						if !allowEmptyBody {
+							contentType, _, err := mime.ParseMediaType(rawCT)
+							if err != nil || contentType != "application/json" {
+								writeError(w, r, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
+								return
+							}
 						}
 					}
 					r.Body = http.MaxBytesReader(w, r.Body, 8*1024)
@@ -185,7 +182,7 @@ func Security(next http.Handler, origin, username, password string) http.Handler
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), tokenKey{}, token)))
 	})
 	headers := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' blob:; media-src 'self'; manifest-src 'self'; worker-src 'self'; connect-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("X-Frame-Options", "DENY")
 		// Keep same-origin form POSTs from acquiring an opaque (null) Origin.
