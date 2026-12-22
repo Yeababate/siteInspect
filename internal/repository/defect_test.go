@@ -25,32 +25,28 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 9 {
+		t.Fatalf("user_version = %d, want 9", version)
 	}
 
 	cols := testTableColumns(t, repo.db, "defects")
-	for _, want := range []string{"id", "title", "location", "description", "priority", "status", "category", "assignee", "due_date", "created_at", "updated_at"} {
+	for _, want := range []string{"id", "project_id", "title", "location", "description", "priority", "status", "category", "assignee", "due_date", "floor_plan_id", "pin_x", "pin_y", "created_at", "updated_at"} {
 		if !cols[want] {
 			t.Fatalf("missing column %q in defects table (have %v)", want, cols)
 		}
 	}
 
 	indexed := testIndexedColumns(t, repo.db, "defects")
-	for _, want := range []string{"status", "priority", "category", "due_date"} {
+	for _, want := range []string{"status", "priority", "category", "due_date", "floor_plan_id", "project_id"} {
 		if !indexed[want] {
 			t.Fatalf("missing index on column %q (indexed: %v)", want, indexed)
 		}
 	}
 
-	for _, table := range []string{"defect_photos", "defect_notes", "defect_analyses"} {
+	for _, table := range []string{"defect_photos", "defect_notes", "floor_plans", "projects"} {
 		if !testTableExists(t, repo.db, table) {
 			t.Fatalf("missing table %q", table)
 		}
-	}
-	analysisIndexed := testIndexedColumns(t, repo.db, "defect_analyses")
-	if !analysisIndexed["defect_id"] {
-		t.Fatalf("missing index on defect_analyses(defect_id) (indexed: %v)", analysisIndexed)
 	}
 }
 
@@ -92,9 +88,9 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
+	if version != 9 {
 		repo.Close()
-		t.Fatalf("user_version = %d, want 4", version)
+		t.Fatalf("user_version = %d, want 9", version)
 	}
 
 	ctx := context.Background()
@@ -463,8 +459,8 @@ PRAGMA user_version = 1;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 9 {
+		t.Fatalf("user_version = %d, want 9", version)
 	}
 
 	d, err := repo.GetByID(context.Background(), 1)
@@ -793,152 +789,226 @@ PRAGMA user_version = 2;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 4 {
-		t.Fatalf("user_version = %d, want 4", version)
+	if version != 9 {
+		t.Fatalf("user_version = %d, want 9", version)
 	}
 
-	if !testTableExists(t, repo.db, "defect_analyses") {
-		t.Fatalf("missing defect_analyses table after v2->v3 migration")
+	if !testTableExists(t, repo.db, "floor_plans") {
+		t.Fatalf("missing floor_plans table after v2->v5 migration")
 	}
-	cols := testTableColumns(t, repo.db, "defect_analyses")
+	cols := testTableColumns(t, repo.db, "floor_plans")
 	for _, want := range []string{
-		"id", "defect_id", "photo_id", "engine", "crack_detected", "severity",
-		"confidence", "crack_coverage_pct", "pattern", "suggested_category",
-		"suggested_priority", "safety_flag", "safety_note", "summary",
-		"recommendations_json", "created_at",
+		"id", "name", "level", "storage_name", "original_name",
+		"content_type", "source_type", "width", "height", "size_bytes", "created_at",
 	} {
 		if !cols[want] {
-			t.Fatalf("missing column %q in defect_analyses (have %v)", want, cols)
+			t.Fatalf("missing column %q in floor_plans (have %v)", want, cols)
 		}
-	}
-	indexed := testIndexedColumns(t, repo.db, "defect_analyses")
-	if !indexed["defect_id"] {
-		t.Fatalf("missing index on defect_analyses(defect_id) (indexed: %v)", indexed)
 	}
 
 	d, err := repo.GetByID(context.Background(), 1)
 	if err != nil {
 		t.Fatalf("GetByID(1): %v", err)
 	}
-	if d.Title != "V2 beam crack" || d.Category != "Structural" {
+	if d.Title != "V2 beam crack" || d.Category != "Structural" || d.FloorPlanID != 0 || d.PinX != 0 || d.PinY != 0 {
 		t.Fatalf("existing v2 defect altered by migration: %+v", d)
 	}
 }
 
-func TestRepositoryAnalysesSaveLatestAndCascade(t *testing.T) {
-	repo, err := Open(filepath.Join(t.TempDir(), "analyses.db"))
+func TestRepositoryFloorPlansAndDefectPinning(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "floorplans.db"))
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
 	defer repo.Close()
 
 	ctx := context.Background()
-	id1, err := repo.Create(ctx, model.Defect{Title: "Concrete crack", Location: "L1", Priority: "High", Category: "Structural"})
-	if err != nil {
-		t.Fatalf("create 1: %v", err)
-	}
-	id2, err := repo.Create(ctx, model.Defect{Title: "Minor scuff", Location: "L2", Priority: "Low", Category: "Finishing"})
-	if err != nil {
-		t.Fatalf("create 2: %v", err)
+
+	empty, err := repo.ListFloorPlans(ctx)
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("empty ListFloorPlans = (%#v, %v)", empty, err)
 	}
 
-	// Returns nil, nil when defect exists but has no analyses yet.
-	none, err := repo.LatestAnalysis(ctx, int(id1))
-	if err != nil || none != nil {
-		t.Fatalf("LatestAnalysis before save = (%+v, %v), want (nil, nil)", none, err)
-	}
-
-	// Returns ErrNotFound for missing defect.
-	if _, err := repo.LatestAnalysis(ctx, 9999); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("LatestAnalysis(9999) err = %v, want ErrNotFound", err)
-	}
-	if _, err := repo.SaveAnalysis(ctx, model.Analysis{
-		DefectID:          9999,
-		Engine:            "local-cv",
-		Severity:          "None",
-		SuggestedCategory: "General",
-		SuggestedPriority: "Low",
-		Recommendations:   []string{"Check site"},
-	}); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("SaveAnalysis(9999) err = %v, want ErrNotFound", err)
-	}
-
-	// Save first analysis.
-	a1, err := repo.SaveAnalysis(ctx, model.Analysis{
-		DefectID:          int(id1),
-		PhotoID:           0,
-		Engine:            "local-cv",
-		CrackDetected:     false,
-		Severity:          "None",
-		Confidence:        0.62,
-		CrackCoveragePct:  0.1,
-		Pattern:           "Text-only",
-		SuggestedCategory: "Structural",
-		SuggestedPriority: "Medium",
-		SafetyFlag:        false,
-		SafetyNote:        "",
-		Summary:           "Initial text assessment.",
-		Recommendations:   []string{"Take photo", "Measure width", "Monitor"},
+	fp1, err := repo.CreateFloorPlan(ctx, model.FloorPlan{
+		Name:         "Level 1 Structural",
+		Level:        "Level 01",
+		StorageName:  "plan_1111.png",
+		OriginalName: "level1.pdf",
+		ContentType:  "image/png",
+		SourceType:   "pdf",
+		Width:        1200,
+		Height:       900,
+		SizeBytes:    4096,
 	})
 	if err != nil {
-		t.Fatalf("SaveAnalysis 1: %v", err)
+		t.Fatalf("CreateFloorPlan 1: %v", err)
 	}
-	if a1.ID <= 0 || a1.DefectID != int(id1) || a1.CreatedAt == "" {
-		t.Fatalf("unexpected saved analysis 1: %+v", a1)
+	if fp1.ID <= 0 || fp1.ImageURL != "/api/floor-plans/1/image" || fp1.SourceType != "pdf" || fp1.Width != 1200 || fp1.Height != 900 {
+		t.Fatalf("unexpected fp1: %+v", fp1)
 	}
 
-	// Save second analysis and verify LatestAnalysis returns the newest one.
-	a2, err := repo.SaveAnalysis(ctx, model.Analysis{
-		DefectID:          int(id1),
-		PhotoID:           5,
-		Engine:            "local-cv",
-		CrackDetected:     true,
-		Severity:          "Severe",
-		Confidence:        0.88,
-		CrackCoveragePct:  6.4,
-		Pattern:           "Linear / Structural",
-		SuggestedCategory: "Structural",
-		SuggestedPriority: "High",
-		SafetyFlag:        true,
-		SafetyNote:        "Arrange structural engineer review.",
-		Summary:           "Severe linear crack detected.",
-		Recommendations:   []string{"Install tell-tale gauge", "Restrict load", "Engage structural engineer"},
+	fp2, err := repo.CreateFloorPlan(ctx, model.FloorPlan{
+		Name:         "Roof Plan",
+		Level:        "Roof",
+		StorageName:  "plan_2222.jpg",
+		OriginalName: "roof.jpg",
+		ContentType:  "image/jpeg",
+		SourceType:   "image",
+		Width:        800,
+		Height:       600,
+		SizeBytes:    2048,
 	})
 	if err != nil {
-		t.Fatalf("SaveAnalysis 2: %v", err)
-	}
-	if a2.ID <= a1.ID {
-		t.Fatalf("expected increasing analysis IDs: a1=%d a2=%d", a1.ID, a2.ID)
+		t.Fatalf("CreateFloorPlan 2: %v", err)
 	}
 
-	latest, err := repo.LatestAnalysis(ctx, int(id1))
-	if err != nil || latest == nil {
-		t.Fatalf("LatestAnalysis after 2 saves = (%+v, %v)", latest, err)
-	}
-	if latest.ID != a2.ID || latest.PhotoID != 5 || !latest.CrackDetected || latest.Severity != "Severe" ||
-		!latest.SafetyFlag || latest.SafetyNote != "Arrange structural engineer review." ||
-		len(latest.Recommendations) != 3 || latest.Recommendations[0] != "Install tell-tale gauge" {
-		t.Fatalf("unexpected latest analysis: %+v", latest)
+	plans, err := repo.ListFloorPlans(ctx)
+	if err != nil || len(plans) != 2 || plans[0].ID != fp2.ID || plans[1].ID != fp1.ID {
+		t.Fatalf("ListFloorPlans = (%+v, %v), want 2 plans newest first", plans, err)
 	}
 
-	// Defect 2 still has no analysis.
-	other, err := repo.LatestAnalysis(ctx, int(id2))
-	if err != nil || other != nil {
-		t.Fatalf("LatestAnalysis(id2) = (%+v, %v), want (nil, nil)", other, err)
+	if _, err := repo.GetFloorPlan(ctx, 9999); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetFloorPlan(9999) err = %v, want ErrNotFound", err)
 	}
 
-	// Deleting defect 1 cascades to defect_analyses.
-	if err := repo.Delete(ctx, int(id1)); err != nil {
-		t.Fatalf("Delete defect 1: %v", err)
+	// Create defect pinned to fp1.
+	d1ID, err := repo.Create(ctx, model.Defect{
+		Title:       "Column crack",
+		Location:    "Grid B4",
+		Priority:    "High",
+		FloorPlanID: fp1.ID,
+		PinX:        0.25,
+		PinY:        0.75,
+	})
+	if err != nil {
+		t.Fatalf("Create pinned defect: %v", err)
 	}
-	var count int
-	if err := repo.db.QueryRow("SELECT COUNT(*) FROM defect_analyses WHERE defect_id = ?", id1).Scan(&count); err != nil {
-		t.Fatalf("count cascaded analyses: %v", err)
+	d1, err := repo.GetByID(ctx, int(d1ID))
+	if err != nil || d1.FloorPlanID != fp1.ID || d1.PinX != 0.25 || d1.PinY != 0.75 {
+		t.Fatalf("unexpected pinned defect: %+v (err %v)", d1, err)
 	}
-	if count != 0 {
-		t.Fatalf("expected 0 analyses after cascade delete, got %d", count)
+
+	// Move pin via SetDefectPin.
+	moved, err := repo.SetDefectPin(ctx, int(d1ID), fp2.ID, 0.6, 0.4)
+	if err != nil || moved.FloorPlanID != fp2.ID || moved.PinX != 0.6 || moved.PinY != 0.4 {
+		t.Fatalf("SetDefectPin move = (%+v, %v)", moved, err)
 	}
-	if _, err := repo.LatestAnalysis(ctx, int(id1)); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("LatestAnalysis after delete err = %v, want ErrNotFound", err)
+	if _, err := repo.SetDefectPin(ctx, 9999, fp2.ID, 0.5, 0.5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetDefectPin missing defect err = %v, want ErrNotFound", err)
+	}
+
+	// Delete fp2 clears pin on linked defect d1.
+	deleted, err := repo.DeleteFloorPlan(ctx, fp2.ID)
+	if err != nil || deleted.StorageName != "plan_2222.jpg" {
+		t.Fatalf("DeleteFloorPlan(fp2) = (%+v, %v)", deleted, err)
+	}
+	d1After, err := repo.GetByID(ctx, int(d1ID))
+	if err != nil || d1After.FloorPlanID != 0 || d1After.PinX != 0 || d1After.PinY != 0 {
+		t.Fatalf("expected pin cleared after deleting floor plan, got %+v (err %v)", d1After, err)
+	}
+	if _, err := repo.DeleteFloorPlan(ctx, fp2.ID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("second DeleteFloorPlan err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestRepositoryLocationFilterAndListLocations(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "locations.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+
+	// Empty DB returns non-nil empty slice.
+	emptyLocs, err := repo.ListLocations(ctx)
+	if err != nil {
+		t.Fatalf("ListLocations empty: %v", err)
+	}
+	if emptyLocs == nil || len(emptyLocs) != 0 {
+		t.Fatalf("ListLocations empty = %#v, want non-nil empty slice", emptyLocs)
+	}
+
+	// Seed defects across locations with case/whitespace variations.
+	id1, err := repo.Create(ctx, model.Defect{
+		Title:    "Slab crack",
+		Location: "Level 01",
+		Category: "Structural",
+		Priority: "High",
+	})
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	id2, err := repo.Create(ctx, model.Defect{
+		Title:    "Loose outlet",
+		Location: "  level 01  ",
+		Category: "Electrical",
+		Priority: "Medium",
+	})
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	if _, err := repo.Update(ctx, int(id2), model.DefectUpdate{Status: strPtr("Resolved")}); err != nil {
+		t.Fatalf("resolve 2: %v", err)
+	}
+	_, err = repo.Create(ctx, model.Defect{
+		Title:    "Pipe leak",
+		Location: "Level 02",
+		Category: "Plumbing",
+		Priority: "High",
+	})
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+	_, err = repo.Create(ctx, model.Defect{
+		Title:    "Membrane tear",
+		Location: "Roof",
+		Category: "Structural",
+		Priority: "Low",
+	})
+	if err != nil {
+		t.Fatalf("seed 4: %v", err)
+	}
+
+	locs, err := repo.ListLocations(ctx)
+	if err != nil {
+		t.Fatalf("ListLocations: %v", err)
+	}
+	wantLocs := []string{"Level 01", "Level 02", "Roof"}
+	if len(locs) != len(wantLocs) {
+		t.Fatalf("ListLocations = %v, want %v", locs, wantLocs)
+	}
+	for i := range wantLocs {
+		if locs[i] != wantLocs[i] {
+			t.Fatalf("ListLocations[%d] = %q, want %q (full: %v)", i, locs[i], wantLocs[i], locs)
+		}
+	}
+
+	// Case-insensitive + trimmed location matching.
+	l1, err := repo.ListFiltered(ctx, model.DefectFilter{Location: "Level 01"})
+	if err != nil || len(l1) != 2 {
+		t.Fatalf("Location='Level 01' got (%d, %v), want 2", len(l1), err)
+	}
+	l1Trimmed, err := repo.ListFiltered(ctx, model.DefectFilter{Location: "  LEVEL 01  "})
+	if err != nil || len(l1Trimmed) != 2 {
+		t.Fatalf("Location='  LEVEL 01  ' got (%d, %v), want 2", len(l1Trimmed), err)
+	}
+
+	// Combined with status, priority, category, and query.
+	combined, err := repo.ListFiltered(ctx, model.DefectFilter{
+		Location: "level 01",
+		Status:   "Open",
+		Priority: "High",
+		Category: "Structural",
+		Query:    "crack",
+	})
+	if err != nil || len(combined) != 1 || combined[0].ID != int(id1) {
+		t.Fatalf("combined filter got (%+v, %v), want only id %d", combined, err, id1)
+	}
+
+	// Non-matching location returns empty non-nil slice.
+	none, err := repo.ListFiltered(ctx, model.DefectFilter{Location: "Basement"})
+	if err != nil || none == nil || len(none) != 0 {
+		t.Fatalf("non-matching location got (%#v, %v), want empty non-nil slice", none, err)
 	}
 }

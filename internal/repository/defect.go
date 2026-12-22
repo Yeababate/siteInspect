@@ -3,7 +3,6 @@ package repository
 import (
 	"context"
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"net/url"
@@ -22,8 +21,11 @@ var ErrNotFound = errors.New("defect not found")
 type DefectRepository interface {
 	List(ctx context.Context) ([]model.Defect, error)
 	ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error)
+	ListLocations(ctx context.Context) ([]string, error)
+	ListLocationsByProject(ctx context.Context, projectID int64) ([]string, error)
 	GetByID(ctx context.Context, id int) (model.Defect, error)
 	Summary(ctx context.Context) (model.Summary, error)
+	SummaryByProject(ctx context.Context, projectID int64) (model.Summary, error)
 	Create(ctx context.Context, d model.Defect) (int64, error)
 	Update(ctx context.Context, id int, u model.DefectUpdate) (model.Defect, error)
 	Delete(ctx context.Context, id int) error
@@ -36,8 +38,18 @@ type DefectRepository interface {
 	ListNotes(ctx context.Context, defectID int) ([]model.Note, error)
 	CreateNote(ctx context.Context, n model.Note) (model.Note, error)
 
-	SaveAnalysis(ctx context.Context, a model.Analysis) (model.Analysis, error)
-	LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error)
+	ListFloorPlans(ctx context.Context) ([]model.FloorPlan, error)
+	ListFloorPlansByProject(ctx context.Context, projectID int64) ([]model.FloorPlan, error)
+	GetFloorPlan(ctx context.Context, id int64) (model.FloorPlan, error)
+	CreateFloorPlan(ctx context.Context, fp model.FloorPlan) (model.FloorPlan, error)
+	DeleteFloorPlan(ctx context.Context, id int64) (model.FloorPlan, error)
+	SetDefectPin(ctx context.Context, defectID int, floorPlanID int64, pinX, pinY float64) (model.Defect, error)
+
+	ListProjects(ctx context.Context) ([]model.Project, error)
+	GetProject(ctx context.Context, id int64) (model.Project, error)
+	CreateProject(ctx context.Context, p model.Project) (model.Project, error)
+	UpdateProject(ctx context.Context, id int64, u model.ProjectUpdate) (model.Project, error)
+	CountActiveProjects(ctx context.Context) (int, error)
 }
 
 type SQLite struct{ db *sql.DB }
@@ -262,6 +274,307 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if version < 5 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS floor_plans (
+			id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+			level TEXT NOT NULL DEFAULT '',
+			storage_name TEXT NOT NULL UNIQUE,
+			original_name TEXT NOT NULL,
+			content_type TEXT NOT NULL CHECK (content_type IN ('image/jpeg', 'image/png', 'image/webp')),
+			source_type TEXT NOT NULL CHECK (source_type IN ('image', 'pdf')),
+			width INTEGER NOT NULL DEFAULT 0,
+			height INTEGER NOT NULL DEFAULT 0,
+			size_bytes INTEGER NOT NULL CHECK (size_bytes > 0),
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		cols, err := tableColumns(tx, "defects")
+		if err != nil {
+			return err
+		}
+		if !cols["floor_plan_id"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN floor_plan_id INTEGER NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+		if !cols["pin_x"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN pin_x REAL NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+		if !cols["pin_y"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN pin_y REAL NOT NULL DEFAULT 0"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_floor_plan_id ON defects(floor_plan_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 5"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 6 {
+		if _, err := db.Exec("PRAGMA foreign_keys = OFF"); err != nil {
+			return err
+		}
+		defer func() {
+			_, _ = db.Exec("PRAGMA foreign_keys = ON")
+		}()
+
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS users (
+			id INTEGER PRIMARY KEY,
+			username TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL,
+			role TEXT NOT NULL CHECK (role IN ('inspector','contractor','viewer')),
+			trade TEXT NOT NULL DEFAULT '',
+			password_hash TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS sessions (
+			token_hash TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			expires_at TEXT NOT NULL,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_sessions_user_id ON sessions(user_id)"); err != nil {
+			return err
+		}
+
+		if _, err := tx.Exec(`CREATE TABLE defects_v6 (
+			id INTEGER PRIMARY KEY,
+			title TEXT NOT NULL CHECK (length(title) BETWEEN 1 AND 160),
+			location TEXT NOT NULL CHECK (length(location) BETWEEN 1 AND 160),
+			description TEXT NOT NULL DEFAULT '',
+			category TEXT NOT NULL DEFAULT 'General',
+			priority TEXT NOT NULL DEFAULT 'Medium' CHECK (priority IN ('Low', 'Medium', 'High')),
+			status TEXT NOT NULL DEFAULT 'Open' CHECK (status IN ('Open', 'In progress', 'Ready for review', 'Resolved')),
+			assignee TEXT NOT NULL DEFAULT '',
+			due_date TEXT NOT NULL DEFAULT '',
+			floor_plan_id INTEGER NOT NULL DEFAULT 0,
+			pin_x REAL NOT NULL DEFAULT 0,
+			pin_y REAL NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TEXT NOT NULL DEFAULT ''
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO defects_v6 (id, title, location, description, category, priority, status, assignee, due_date, floor_plan_id, pin_x, pin_y, created_at, updated_at)
+			SELECT id, title, location, description, category, priority, status, assignee, due_date, floor_plan_id, pin_x, pin_y, created_at, updated_at FROM defects`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE defects`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE defects_v6 RENAME TO defects`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_status ON defects(status)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_priority ON defects(priority)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_category ON defects(category)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_due_date ON defects(due_date)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_floor_plan_id ON defects(floor_plan_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 6"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+			return err
+		}
+	}
+	if version < 7 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS projects (
+			id INTEGER PRIMARY KEY,
+			name TEXT NOT NULL CHECK (length(name) BETWEEN 1 AND 120),
+			code TEXT NOT NULL DEFAULT '',
+			location TEXT NOT NULL DEFAULT '',
+			archived INTEGER NOT NULL DEFAULT 0,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		var projectCount int
+		if err := tx.QueryRow(`SELECT COUNT(*) FROM projects`).Scan(&projectCount); err != nil {
+			return err
+		}
+		if projectCount == 0 {
+			if _, err := tx.Exec(`INSERT INTO projects (id, name, code, location) VALUES (1, 'Main Site', 'SITE-01', '')`); err != nil {
+				return err
+			}
+		}
+		defectCols, err := tableColumns(tx, "defects")
+		if err != nil {
+			return err
+		}
+		if !defectCols["project_id"] {
+			if _, err := tx.Exec("ALTER TABLE defects ADD COLUMN project_id INTEGER NOT NULL DEFAULT 1"); err != nil {
+				return err
+			}
+		}
+		planCols, err := tableColumns(tx, "floor_plans")
+		if err != nil {
+			return err
+		}
+		if !planCols["project_id"] {
+			if _, err := tx.Exec("ALTER TABLE floor_plans ADD COLUMN project_id INTEGER NOT NULL DEFAULT 1"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_defects_project_id ON defects(project_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_floor_plans_project_id ON floor_plans(project_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 7"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
+	if version < 8 {
+		if _, err := db.Exec("PRAGMA foreign_keys = OFF"); err != nil {
+			return err
+		}
+		defer func() {
+			_, _ = db.Exec("PRAGMA foreign_keys = ON")
+		}()
+
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE users_v8 (
+			id INTEGER PRIMARY KEY,
+			username TEXT NOT NULL UNIQUE,
+			display_name TEXT NOT NULL,
+			role TEXT NOT NULL CHECK (role IN ('admin','inspector','contractor','viewer')),
+			trade TEXT NOT NULL DEFAULT '',
+			password_hash TEXT NOT NULL,
+			active INTEGER NOT NULL DEFAULT 1,
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`INSERT INTO users_v8 (id, username, display_name, role, trade, password_hash, active, created_at)
+			SELECT id, username, display_name, role, trade, password_hash, active, created_at FROM users`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DROP TABLE users`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`ALTER TABLE users_v8 RENAME TO users`); err != nil {
+			return err
+		}
+
+		var totalUsers, adminCount int
+		if err := tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(CASE WHEN role = 'admin' THEN 1 ELSE 0 END), 0) FROM users`).Scan(&totalUsers, &adminCount); err != nil {
+			return err
+		}
+		if totalUsers > 0 && adminCount == 0 {
+			if _, err := tx.Exec(`UPDATE users
+				SET role = 'admin'
+				WHERE id = (
+					SELECT id FROM users
+					ORDER BY CASE WHEN role = 'inspector' THEN 0 ELSE 1 END, active DESC, id ASC
+					LIMIT 1
+				)`); err != nil {
+				return err
+			}
+		}
+
+		if _, err := tx.Exec("PRAGMA user_version = 8"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if _, err := db.Exec("PRAGMA foreign_keys = ON"); err != nil {
+			return err
+		}
+	}
+	if version < 9 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		userCols, err := tableColumns(tx, "users")
+		if err != nil {
+			return err
+		}
+		if !userCols["email"] {
+			if _, err := tx.Exec("ALTER TABLE users ADD COLUMN email TEXT NOT NULL DEFAULT ''"); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.Exec("CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_unique ON users(LOWER(email)) WHERE email != ''"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS auth_tokens (
+			token_hash TEXT PRIMARY KEY,
+			user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+			kind TEXT NOT NULL CHECK (kind IN ('invite', 'password_reset')),
+			expires_at TEXT NOT NULL,
+			used_at TEXT NOT NULL DEFAULT '',
+			created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_auth_tokens_user_id ON auth_tokens(user_id)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 9"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -291,10 +604,11 @@ func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
 
 func (s *SQLite) Close() error { return s.db.Close() }
 
-const defectSelectColumns = `SELECT d.id, d.title, d.location, d.description, d.category, d.priority, d.status,
+const defectSelectColumns = `SELECT d.id, d.project_id, d.title, d.location, d.description, d.category, d.priority, d.status,
 	d.assignee, d.due_date,
 	(SELECT COUNT(*) FROM defect_photos p WHERE p.defect_id = d.id) AS photo_count,
 	(d.due_date != '' AND d.due_date < date('now') AND d.status != 'Resolved') AS overdue,
+	d.floor_plan_id, d.pin_x, d.pin_y,
 	d.created_at, d.updated_at
 	FROM defects d`
 
@@ -311,6 +625,10 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 		conditions []string
 		args       []any
 	)
+	if filter.ProjectID > 0 {
+		conditions = append(conditions, "d.project_id = ?")
+		args = append(args, filter.ProjectID)
+	}
 	if filter.Status != "" {
 		conditions = append(conditions, "d.status = ?")
 		args = append(args, filter.Status)
@@ -322,6 +640,14 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 	if filter.Category != "" {
 		conditions = append(conditions, "d.category = ?")
 		args = append(args, filter.Category)
+	}
+	if strings.TrimSpace(filter.Location) != "" {
+		conditions = append(conditions, "LOWER(TRIM(d.location)) = LOWER(TRIM(?))")
+		args = append(args, filter.Location)
+	}
+	if strings.TrimSpace(filter.Assignee) != "" {
+		conditions = append(conditions, "LOWER(TRIM(d.assignee)) = LOWER(TRIM(?))")
+		args = append(args, filter.Assignee)
 	}
 	if filter.Overdue {
 		conditions = append(conditions, "(d.due_date != '' AND d.due_date < date('now') AND d.status != 'Resolved')")
@@ -350,6 +676,7 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 		)
 		if err := rows.Scan(
 			&defect.ID,
+			&defect.ProjectID,
 			&defect.Title,
 			&defect.Location,
 			&defect.Description,
@@ -360,6 +687,9 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 			&defect.DueDate,
 			&defect.PhotoCount,
 			&overdue,
+			&defect.FloorPlanID,
+			&defect.PinX,
+			&defect.PinY,
 			&defect.CreatedAt,
 			&defect.UpdatedAt,
 		); err != nil {
@@ -369,6 +699,41 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 		defects = append(defects, defect)
 	}
 	return defects, rows.Err()
+}
+
+// ListLocations returns sorted distinct non-empty trimmed locations across all defects,
+// deduplicated case-insensitively.
+func (s *SQLite) ListLocations(ctx context.Context) ([]string, error) {
+	return s.ListLocationsByProject(ctx, 0)
+}
+
+// ListLocationsByProject returns sorted distinct non-empty trimmed locations for a project
+// (or all projects when projectID <= 0), deduplicated case-insensitively.
+func (s *SQLite) ListLocationsByProject(ctx context.Context, projectID int64) ([]string, error) {
+	query := `SELECT MIN(TRIM(location))
+		 FROM defects
+		 WHERE TRIM(location) != ''`
+	var args []any
+	if projectID > 0 {
+		query += ` AND project_id = ?`
+		args = append(args, projectID)
+	}
+	query += ` GROUP BY LOWER(TRIM(location))
+		 ORDER BY LOWER(TRIM(location)) ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	locations := make([]string, 0)
+	for rows.Next() {
+		var loc string
+		if err := rows.Scan(&loc); err != nil {
+			return nil, err
+		}
+		locations = append(locations, loc)
+	}
+	return locations, rows.Err()
 }
 
 func (s *SQLite) GetByID(ctx context.Context, id int) (model.Defect, error) {
@@ -382,6 +747,7 @@ func (s *SQLite) GetByID(ctx context.Context, id int) (model.Defect, error) {
 		id,
 	).Scan(
 		&defect.ID,
+		&defect.ProjectID,
 		&defect.Title,
 		&defect.Location,
 		&defect.Description,
@@ -392,6 +758,9 @@ func (s *SQLite) GetByID(ctx context.Context, id int) (model.Defect, error) {
 		&defect.DueDate,
 		&defect.PhotoCount,
 		&overdue,
+		&defect.FloorPlanID,
+		&defect.PinX,
+		&defect.PinY,
 		&defect.CreatedAt,
 		&defect.UpdatedAt,
 	)
@@ -407,11 +776,15 @@ func (s *SQLite) Create(ctx context.Context, d model.Defect) (int64, error) {
 	if category == "" {
 		category = "General"
 	}
+	projectID := d.ProjectID
+	if projectID <= 0 {
+		projectID = 1
+	}
 	result, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO defects (title, location, description, category, priority, status, assignee, due_date, created_at, updated_at)
-		 VALUES (?, ?, ?, ?, ?, 'Open', ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
-		d.Title, d.Location, d.Description, category, d.Priority, d.Assignee, d.DueDate,
+		`INSERT INTO defects (project_id, title, location, description, category, priority, status, assignee, due_date, floor_plan_id, pin_x, pin_y, created_at, updated_at)
+		 VALUES (?, ?, ?, ?, ?, ?, 'Open', ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)`,
+		projectID, d.Title, d.Location, d.Description, category, d.Priority, d.Assignee, d.DueDate, d.FloorPlanID, d.PinX, d.PinY,
 	)
 	if err != nil {
 		return 0, err
@@ -456,6 +829,18 @@ func (s *SQLite) Update(ctx context.Context, id int, u model.DefectUpdate) (mode
 		sets = append(sets, "due_date = ?")
 		args = append(args, *u.DueDate)
 	}
+	if u.FloorPlanID != nil {
+		sets = append(sets, "floor_plan_id = ?")
+		args = append(args, *u.FloorPlanID)
+	}
+	if u.PinX != nil {
+		sets = append(sets, "pin_x = ?")
+		args = append(args, *u.PinX)
+	}
+	if u.PinY != nil {
+		sets = append(sets, "pin_y = ?")
+		args = append(args, *u.PinY)
+	}
 	sets = append(sets, "updated_at = CURRENT_TIMESTAMP")
 	args = append(args, id)
 
@@ -489,17 +874,29 @@ func (s *SQLite) Delete(ctx context.Context, id int) error {
 }
 
 func (s *SQLite) Summary(ctx context.Context) (model.Summary, error) {
+	return s.SummaryByProject(ctx, 0)
+}
+
+func (s *SQLite) SummaryByProject(ctx context.Context, projectID int64) (model.Summary, error) {
 	var summary model.Summary
-	err := s.db.QueryRowContext(ctx, `SELECT COUNT(*),
+	query := `SELECT COUNT(*),
   COALESCE(SUM(status = 'Open'), 0),
   COALESCE(SUM(status = 'In progress'), 0),
+  COALESCE(SUM(status = 'Ready for review'), 0),
   COALESCE(SUM(status = 'Resolved'), 0),
   COALESCE(SUM(priority = 'High' AND status != 'Resolved'), 0),
   COALESCE(SUM(due_date != '' AND due_date < date('now') AND status != 'Resolved'), 0)
-  FROM defects`).Scan(
+  FROM defects`
+	var args []any
+	if projectID > 0 {
+		query += ` WHERE project_id = ?`
+		args = append(args, projectID)
+	}
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(
 		&summary.Total,
 		&summary.Open,
 		&summary.InProgress,
+		&summary.ReadyForReview,
 		&summary.Resolved,
 		&summary.HighOpen,
 		&summary.Overdue,
@@ -676,128 +1073,179 @@ func (s *SQLite) CreateNote(ctx context.Context, n model.Note) (model.Note, erro
 	return created, err
 }
 
-func (s *SQLite) SaveAnalysis(ctx context.Context, a model.Analysis) (model.Analysis, error) {
-	var exists int
-	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM defects WHERE id = ?", a.DefectID).Scan(&exists)
+func floorPlanImageURL(id int64) string {
+	return fmt.Sprintf("/api/floor-plans/%d/image", id)
+}
+
+func (s *SQLite) ListFloorPlans(ctx context.Context) ([]model.FloorPlan, error) {
+	return s.ListFloorPlansByProject(ctx, 0)
+}
+
+func (s *SQLite) ListFloorPlansByProject(ctx context.Context, projectID int64) ([]model.FloorPlan, error) {
+	query := `SELECT id, project_id, name, level, storage_name, original_name, content_type, source_type, width, height, size_bytes, created_at
+		 FROM floor_plans`
+	var args []any
+	if projectID > 0 {
+		query += ` WHERE project_id = ?`
+		args = append(args, projectID)
+	}
+	query += ` ORDER BY id DESC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	plans := make([]model.FloorPlan, 0)
+	for rows.Next() {
+		var fp model.FloorPlan
+		if err := rows.Scan(
+			&fp.ID,
+			&fp.ProjectID,
+			&fp.Name,
+			&fp.Level,
+			&fp.StorageName,
+			&fp.OriginalName,
+			&fp.ContentType,
+			&fp.SourceType,
+			&fp.Width,
+			&fp.Height,
+			&fp.SizeBytes,
+			&fp.CreatedAt,
+		); err != nil {
+			return nil, err
+		}
+		fp.ImageURL = floorPlanImageURL(fp.ID)
+		plans = append(plans, fp)
+	}
+	return plans, rows.Err()
+}
+
+func (s *SQLite) GetFloorPlan(ctx context.Context, id int64) (model.FloorPlan, error) {
+	var fp model.FloorPlan
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT id, project_id, name, level, storage_name, original_name, content_type, source_type, width, height, size_bytes, created_at
+		 FROM floor_plans WHERE id = ?`,
+		id,
+	).Scan(
+		&fp.ID,
+		&fp.ProjectID,
+		&fp.Name,
+		&fp.Level,
+		&fp.StorageName,
+		&fp.OriginalName,
+		&fp.ContentType,
+		&fp.SourceType,
+		&fp.Width,
+		&fp.Height,
+		&fp.SizeBytes,
+		&fp.CreatedAt,
+	)
 	if errors.Is(err, sql.ErrNoRows) {
-		return model.Analysis{}, ErrNotFound
+		return model.FloorPlan{}, ErrNotFound
 	}
 	if err != nil {
-		return model.Analysis{}, err
+		return model.FloorPlan{}, err
 	}
+	fp.ImageURL = floorPlanImageURL(fp.ID)
+	return fp, nil
+}
 
-	recs := a.Recommendations
-	if recs == nil {
-		recs = make([]string, 0)
+func (s *SQLite) CreateFloorPlan(ctx context.Context, fp model.FloorPlan) (model.FloorPlan, error) {
+	projectID := fp.ProjectID
+	if projectID <= 0 {
+		projectID = 1
 	}
-	recsJSON, err := json.Marshal(recs)
-	if err != nil {
-		return model.Analysis{}, fmt.Errorf("encode recommendations: %w", err)
-	}
-	crackDetected := 0
-	if a.CrackDetected {
-		crackDetected = 1
-	}
-	safetyFlag := 0
-	if a.SafetyFlag {
-		safetyFlag = 1
-	}
-
 	result, err := s.db.ExecContext(
 		ctx,
-		`INSERT INTO defect_analyses (
-			defect_id, photo_id, engine, crack_detected, severity, confidence,
-			crack_coverage_pct, pattern, suggested_category, suggested_priority,
-			safety_flag, safety_note, summary, recommendations_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
-		a.DefectID, a.PhotoID, a.Engine, crackDetected, a.Severity, a.Confidence,
-		a.CrackCoveragePct, a.Pattern, a.SuggestedCategory, a.SuggestedPriority,
-		safetyFlag, a.SafetyNote, a.Summary, string(recsJSON),
+		`INSERT INTO floor_plans (project_id, name, level, storage_name, original_name, content_type, source_type, width, height, size_bytes, created_at)
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)`,
+		projectID, fp.Name, fp.Level, fp.StorageName, fp.OriginalName, fp.ContentType, fp.SourceType, fp.Width, fp.Height, fp.SizeBytes,
 	)
 	if err != nil {
-		return model.Analysis{}, err
+		return model.FloorPlan{}, err
 	}
 	id, err := result.LastInsertId()
 	if err != nil {
-		return model.Analysis{}, err
+		return model.FloorPlan{}, err
 	}
-	row := s.db.QueryRowContext(
+	return s.GetFloorPlan(ctx, id)
+}
+
+func (s *SQLite) DeleteFloorPlan(ctx context.Context, id int64) (model.FloorPlan, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return model.FloorPlan{}, err
+	}
+	defer tx.Rollback()
+
+	var fp model.FloorPlan
+	err = tx.QueryRowContext(
 		ctx,
-		`SELECT id, defect_id, photo_id, engine, crack_detected, severity, confidence,
-			crack_coverage_pct, pattern, suggested_category, suggested_priority,
-			safety_flag, safety_note, summary, recommendations_json, created_at
-		 FROM defect_analyses WHERE id = ?`,
+		`SELECT id, project_id, name, level, storage_name, original_name, content_type, source_type, width, height, size_bytes, created_at
+		 FROM floor_plans WHERE id = ?`,
 		id,
+	).Scan(
+		&fp.ID,
+		&fp.ProjectID,
+		&fp.Name,
+		&fp.Level,
+		&fp.StorageName,
+		&fp.OriginalName,
+		&fp.ContentType,
+		&fp.SourceType,
+		&fp.Width,
+		&fp.Height,
+		&fp.SizeBytes,
+		&fp.CreatedAt,
 	)
-	return scanAnalysis(row)
-}
-
-func (s *SQLite) LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error) {
-	var exists int
-	err := s.db.QueryRowContext(ctx, "SELECT 1 FROM defects WHERE id = ?", defectID).Scan(&exists)
 	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
+		return model.FloorPlan{}, ErrNotFound
 	}
 	if err != nil {
-		return nil, err
+		return model.FloorPlan{}, err
 	}
+	fp.ImageURL = floorPlanImageURL(fp.ID)
 
-	row := s.db.QueryRowContext(
+	if _, err := tx.ExecContext(
 		ctx,
-		`SELECT id, defect_id, photo_id, engine, crack_detected, severity, confidence,
-			crack_coverage_pct, pattern, suggested_category, suggested_priority,
-			safety_flag, safety_note, summary, recommendations_json, created_at
-		 FROM defect_analyses WHERE defect_id = ? ORDER BY id DESC LIMIT 1`,
-		defectID,
-	)
-	analysis, err := scanAnalysis(row)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, nil
+		`UPDATE defects SET floor_plan_id = 0, pin_x = 0, pin_y = 0, updated_at = CURRENT_TIMESTAMP WHERE floor_plan_id = ?`,
+		id,
+	); err != nil {
+		return model.FloorPlan{}, err
 	}
+	result, err := tx.ExecContext(ctx, "DELETE FROM floor_plans WHERE id = ?", id)
 	if err != nil {
-		return nil, err
+		return model.FloorPlan{}, err
 	}
-	return &analysis, nil
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return model.FloorPlan{}, err
+	}
+	if affected == 0 {
+		return model.FloorPlan{}, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return model.FloorPlan{}, err
+	}
+	return fp, nil
 }
 
-func scanAnalysis(row *sql.Row) (model.Analysis, error) {
-	var (
-		a             model.Analysis
-		crackDetected int
-		safetyFlag    int
-		recsJSON      string
+func (s *SQLite) SetDefectPin(ctx context.Context, defectID int, floorPlanID int64, pinX, pinY float64) (model.Defect, error) {
+	result, err := s.db.ExecContext(
+		ctx,
+		`UPDATE defects SET floor_plan_id = ?, pin_x = ?, pin_y = ?, updated_at = CURRENT_TIMESTAMP WHERE id = ?`,
+		floorPlanID, pinX, pinY, defectID,
 	)
-	if err := row.Scan(
-		&a.ID,
-		&a.DefectID,
-		&a.PhotoID,
-		&a.Engine,
-		&crackDetected,
-		&a.Severity,
-		&a.Confidence,
-		&a.CrackCoveragePct,
-		&a.Pattern,
-		&a.SuggestedCategory,
-		&a.SuggestedPriority,
-		&safetyFlag,
-		&a.SafetyNote,
-		&a.Summary,
-		&recsJSON,
-		&a.CreatedAt,
-	); err != nil {
-		return model.Analysis{}, err
+	if err != nil {
+		return model.Defect{}, err
 	}
-	a.CrackDetected = crackDetected != 0
-	a.SafetyFlag = safetyFlag != 0
-	var recs []string
-	if recsJSON != "" {
-		if err := json.Unmarshal([]byte(recsJSON), &recs); err != nil {
-			return model.Analysis{}, fmt.Errorf("decode recommendations: %w", err)
-		}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return model.Defect{}, err
 	}
-	if recs == nil {
-		recs = make([]string, 0)
+	if affected == 0 {
+		return model.Defect{}, ErrNotFound
 	}
-	a.Recommendations = recs
-	return a, nil
+	return s.GetByID(ctx, defectID)
 }

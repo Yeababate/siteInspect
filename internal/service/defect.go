@@ -1,13 +1,20 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"image"
+	_ "image/jpeg"
+	_ "image/png"
+	"math"
 	"net/http"
 	"os"
+	"os/exec"
 	"path"
 	"path/filepath"
 	"strings"
@@ -15,25 +22,29 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"siteinspect/internal/ai"
+	"siteinspect/internal/auth"
 	"siteinspect/internal/model"
 	"siteinspect/internal/repository"
 )
 
-const MaxPhotoBytes = 20 * 1024 * 1024
+const (
+	MaxPhotoBytes     = 20 * 1024 * 1024
+	MaxFloorPlanBytes = 25 * 1024 * 1024
+)
 
 var (
-	ErrValidation    = errors.New("Enter valid defect details. Title and location must be 1–160 characters, description up to 1000 characters, valid priority/category/assignee/due date, and no control characters.")
-	ErrNotFound      = repository.ErrNotFound
-	ErrInvalidFilter = errors.New("Invalid filter parameters.")
-	ErrEmptyUpdate   = errors.New("Provide at least one field to update.")
-	ErrFileTooLarge  = errors.New("Photo exceeds the 20 MiB size limit.")
+	ErrValidation        = errors.New("Enter valid defect details. Title and location must be 1–160 characters, description up to 1000 characters, valid priority/category/assignee/due date, and no control characters.")
+	ErrNotFound          = repository.ErrNotFound
+	ErrInvalidFilter     = errors.New("Invalid filter parameters.")
+	ErrEmptyUpdate       = errors.New("Provide at least one field to update.")
+	ErrFileTooLarge      = errors.New("Photo exceeds the 20 MiB size limit.")
+	ErrFloorPlanTooLarge = errors.New("Floor plan exceeds the 25 MiB size limit.")
+	ErrForbidden         = errors.New("You do not have permission to perform this action.")
 )
 
 type DefectService struct {
 	repository repository.DefectRepository
 	uploadsDir string
-	analyzer   ai.Analyzer
 }
 
 func New(repo repository.DefectRepository) *DefectService {
@@ -41,17 +52,10 @@ func New(repo repository.DefectRepository) *DefectService {
 }
 
 func NewWithUploads(repo repository.DefectRepository, uploadsDir string) *DefectService {
-	return NewWithDeps(repo, uploadsDir, ai.New("", ""))
-}
-
-func NewWithDeps(repo repository.DefectRepository, uploadsDir string, analyzer ai.Analyzer) *DefectService {
 	if strings.TrimSpace(uploadsDir) == "" {
 		uploadsDir = "uploads"
 	}
-	if analyzer == nil {
-		analyzer = ai.New("", "")
-	}
-	return &DefectService{repository: repo, uploadsDir: uploadsDir, analyzer: analyzer}
+	return &DefectService{repository: repo, uploadsDir: uploadsDir}
 }
 
 func (s *DefectService) List(ctx context.Context) ([]model.Defect, error) {
@@ -68,6 +72,24 @@ func (s *DefectService) ListFiltered(ctx context.Context, filter model.DefectFil
 	if filter.Category != "" && !validCategory(filter.Category) {
 		return nil, ErrInvalidFilter
 	}
+	if !utf8.ValidString(filter.Location) {
+		return nil, ErrInvalidFilter
+	}
+	filter.Location = strings.TrimSpace(filter.Location)
+	if filter.Location != "" {
+		if utf8.RuneCountInString(filter.Location) > 160 || strings.IndexFunc(filter.Location, unicode.IsControl) >= 0 {
+			return nil, ErrInvalidFilter
+		}
+	}
+	if !utf8.ValidString(filter.Assignee) {
+		return nil, ErrInvalidFilter
+	}
+	filter.Assignee = strings.TrimSpace(filter.Assignee)
+	if filter.Assignee != "" {
+		if utf8.RuneCountInString(filter.Assignee) > 80 || strings.IndexFunc(filter.Assignee, unicode.IsControl) >= 0 {
+			return nil, ErrInvalidFilter
+		}
+	}
 	if !utf8.ValidString(filter.Query) {
 		return nil, ErrInvalidFilter
 	}
@@ -78,6 +100,14 @@ func (s *DefectService) ListFiltered(ctx context.Context, filter model.DefectFil
 		}
 	}
 	return s.repository.ListFiltered(ctx, filter)
+}
+
+func (s *DefectService) ListLocations(ctx context.Context) ([]string, error) {
+	return s.repository.ListLocations(ctx)
+}
+
+func (s *DefectService) ListLocationsByProject(ctx context.Context, projectID int64) ([]string, error) {
+	return s.repository.ListLocationsByProject(ctx, projectID)
 }
 
 func (s *DefectService) GetByID(ctx context.Context, id int) (model.Defect, error) {
@@ -120,6 +150,33 @@ func (s *DefectService) Create(ctx context.Context, d model.Defect) (int64, erro
 		return 0, ErrValidation
 	}
 
+	if d.ProjectID <= 0 {
+		d.ProjectID = 1
+	}
+
+	if d.FloorPlanID < 0 {
+		return 0, ErrValidation
+	}
+	if d.FloorPlanID == 0 {
+		d.PinX = 0
+		d.PinY = 0
+	} else {
+		if !validPinCoord(d.PinX) || !validPinCoord(d.PinY) {
+			return 0, ErrValidation
+		}
+		fp, err := s.repository.GetFloorPlan(ctx, d.FloorPlanID)
+		if err != nil {
+			return 0, err
+		}
+		fpProjectID := fp.ProjectID
+		if fpProjectID <= 0 {
+			fpProjectID = 1
+		}
+		if fpProjectID != d.ProjectID {
+			return 0, ErrProjectMismatch
+		}
+	}
+
 	return s.repository.Create(ctx, d)
 }
 
@@ -128,7 +185,8 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 		return model.Defect{}, ErrNotFound
 	}
 	if u.Title == nil && u.Location == nil && u.Description == nil && u.Category == nil &&
-		u.Priority == nil && u.Status == nil && u.Assignee == nil && u.DueDate == nil {
+		u.Priority == nil && u.Status == nil && u.Assignee == nil && u.DueDate == nil &&
+		u.FloorPlanID == nil && u.PinX == nil && u.PinY == nil {
 		return model.Defect{}, ErrEmptyUpdate
 	}
 	var cleaned model.DefectUpdate
@@ -188,6 +246,69 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 		}
 		cleaned.DueDate = &v
 	}
+	if u.FloorPlanID != nil {
+		fpID := *u.FloorPlanID
+		if fpID < 0 {
+			return model.Defect{}, ErrValidation
+		}
+		if fpID == 0 {
+			zeroID := int64(0)
+			zeroCoord := 0.0
+			cleaned.FloorPlanID = &zeroID
+			cleaned.PinX = &zeroCoord
+			cleaned.PinY = &zeroCoord
+		} else {
+			if u.PinX != nil && !validPinCoord(*u.PinX) {
+				return model.Defect{}, ErrValidation
+			}
+			if u.PinY != nil && !validPinCoord(*u.PinY) {
+				return model.Defect{}, ErrValidation
+			}
+			fp, err := s.repository.GetFloorPlan(ctx, fpID)
+			if err != nil {
+				return model.Defect{}, err
+			}
+			existingDefect, err := s.repository.GetByID(ctx, id)
+			if err != nil {
+				return model.Defect{}, err
+			}
+			fpProjectID := fp.ProjectID
+			if fpProjectID <= 0 {
+				fpProjectID = 1
+			}
+			defectProjectID := existingDefect.ProjectID
+			if defectProjectID <= 0 {
+				defectProjectID = 1
+			}
+			if fpProjectID != defectProjectID {
+				return model.Defect{}, ErrProjectMismatch
+			}
+			cleaned.FloorPlanID = &fpID
+			if u.PinX != nil {
+				x := *u.PinX
+				cleaned.PinX = &x
+			}
+			if u.PinY != nil {
+				y := *u.PinY
+				cleaned.PinY = &y
+			}
+		}
+	} else {
+		if u.PinX != nil {
+			if !validPinCoord(*u.PinX) {
+				return model.Defect{}, ErrValidation
+			}
+			x := *u.PinX
+			cleaned.PinX = &x
+		}
+		if u.PinY != nil {
+			if !validPinCoord(*u.PinY) {
+				return model.Defect{}, ErrValidation
+			}
+			y := *u.PinY
+			cleaned.PinY = &y
+		}
+	}
 
 	var prevStatus string
 	if cleaned.Status != nil {
@@ -204,13 +325,85 @@ func (s *DefectService) Update(ctx context.Context, id int, u model.DefectUpdate
 	}
 
 	if cleaned.Status != nil && prevStatus != *cleaned.Status {
+		author := "Inspector"
+		if user, ok := auth.UserFromContext(ctx); ok && strings.TrimSpace(user.DisplayName) != "" {
+			author = strings.TrimSpace(user.DisplayName)
+		}
 		_, err := s.repository.CreateNote(ctx, model.Note{
 			DefectID: id,
 			Kind:     "status_change",
-			Author:   "Inspector",
+			Author:   author,
 			Body:     fmt.Sprintf("Status changed from %s to %s", prevStatus, *cleaned.Status),
 		})
 		if err != nil {
+			return model.Defect{}, err
+		}
+	}
+
+	return updated, nil
+}
+
+// TransitionStatus applies a role-checked status transition and records an
+// audit note (plus an optional comment note) stamped with the actor's display name.
+func (s *DefectService) TransitionStatus(ctx context.Context, id int, actor model.User, newStatus, note string) (model.Defect, error) {
+	if id <= 0 {
+		return model.Defect{}, ErrNotFound
+	}
+	if actor.Role == model.RoleViewer {
+		return model.Defect{}, ErrForbidden
+	}
+	if actor.Role != model.RoleAdmin && actor.Role != model.RoleInspector && actor.Role != model.RoleContractor {
+		return model.Defect{}, ErrForbidden
+	}
+	if !validStatus(newStatus) {
+		return model.Defect{}, ErrValidation
+	}
+	cleanNote, ok := normalizeDescription(note)
+	if !ok {
+		return model.Defect{}, ErrValidation
+	}
+
+	existing, err := s.repository.GetByID(ctx, id)
+	if err != nil {
+		return model.Defect{}, err
+	}
+
+	if actor.Role == model.RoleContractor {
+		allowed := (existing.Status == "Open" && (newStatus == "In progress" || newStatus == "Ready for review")) ||
+			(existing.Status == "In progress" && newStatus == "Ready for review")
+		if !allowed {
+			return model.Defect{}, ErrForbidden
+		}
+	}
+
+	statusCopy := newStatus
+	updated, err := s.repository.Update(ctx, id, model.DefectUpdate{Status: &statusCopy})
+	if err != nil {
+		return model.Defect{}, err
+	}
+
+	author := strings.TrimSpace(actor.DisplayName)
+	if author == "" {
+		author = "Inspector"
+	}
+
+	if existing.Status != newStatus {
+		if _, err := s.repository.CreateNote(ctx, model.Note{
+			DefectID: id,
+			Kind:     "status_change",
+			Author:   author,
+			Body:     fmt.Sprintf("Status changed from %s to %s", existing.Status, newStatus),
+		}); err != nil {
+			return model.Defect{}, err
+		}
+	}
+	if cleanNote != "" {
+		if _, err := s.repository.CreateNote(ctx, model.Note{
+			DefectID: id,
+			Kind:     "comment",
+			Author:   author,
+			Body:     cleanNote,
+		}); err != nil {
 			return model.Defect{}, err
 		}
 	}
@@ -239,6 +432,10 @@ func (s *DefectService) Delete(ctx context.Context, id int) error {
 
 func (s *DefectService) Summary(ctx context.Context) (model.Summary, error) {
 	return s.repository.Summary(ctx)
+}
+
+func (s *DefectService) SummaryByProject(ctx context.Context, projectID int64) (model.Summary, error) {
+	return s.repository.SummaryByProject(ctx, projectID)
 }
 
 func (s *DefectService) ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error) {
@@ -366,126 +563,278 @@ func (s *DefectService) AddNote(ctx context.Context, defectID int, author, body 
 	})
 }
 
-func (s *DefectService) AnalyzeDefect(ctx context.Context, defectID, photoID int) (model.Analysis, error) {
-	if defectID <= 0 {
-		return model.Analysis{}, ErrNotFound
+func (s *DefectService) ListFloorPlans(ctx context.Context) ([]model.FloorPlan, error) {
+	return s.repository.ListFloorPlans(ctx)
+}
+
+func (s *DefectService) ListFloorPlansByProject(ctx context.Context, projectID int64) ([]model.FloorPlan, error) {
+	return s.repository.ListFloorPlansByProject(ctx, projectID)
+}
+
+func (s *DefectService) GetFloorPlanImage(ctx context.Context, id int64) (model.FloorPlan, string, error) {
+	if id <= 0 {
+		return model.FloorPlan{}, "", ErrNotFound
 	}
-	if photoID < 0 {
-		return model.Analysis{}, ErrValidation
-	}
-	defect, err := s.repository.GetByID(ctx, defectID)
+	fp, err := s.repository.GetFloorPlan(ctx, id)
 	if err != nil {
-		return model.Analysis{}, err
+		return model.FloorPlan{}, "", err
+	}
+	fullPath, err := s.safePhotoPath(fp.StorageName)
+	if err != nil {
+		return model.FloorPlan{}, "", err
+	}
+	return fp, fullPath, nil
+}
+
+func (s *DefectService) CreateFloorPlan(ctx context.Context, name, level, filename string, data []byte) (model.FloorPlan, error) {
+	return s.CreateFloorPlanInProject(ctx, 1, name, level, filename, data)
+}
+
+func (s *DefectService) CreateFloorPlanInProject(ctx context.Context, projectID int64, name, level, filename string, data []byte) (model.FloorPlan, error) {
+	if projectID <= 0 {
+		projectID = 1
+	}
+	name = strings.TrimSpace(name)
+	if !validFloorPlanName(name) {
+		return model.FloorPlan{}, ErrValidation
+	}
+	level = strings.TrimSpace(level)
+	if !validFloorPlanLevel(level) {
+		return model.FloorPlan{}, ErrValidation
+	}
+	if len(data) > MaxFloorPlanBytes {
+		return model.FloorPlan{}, ErrFloorPlanTooLarge
+	}
+	if len(data) == 0 {
+		return model.FloorPlan{}, ErrValidation
 	}
 
 	var (
-		usedPhotoID int
-		photoData   []byte
+		sourceType  string
 		contentType string
+		ext         string
+		storeData   []byte
+		displayName string
+		width       int
+		height      int
 	)
-	if photoID > 0 {
-		photo, err := s.repository.GetPhoto(ctx, defectID, photoID)
+
+	if isPDF(data) {
+		pngBytes, w, h, err := renderPDFPageOne(ctx, data)
 		if err != nil {
-			return model.Analysis{}, err
+			return model.FloorPlan{}, err
 		}
-		fullPath, err := s.safePhotoPath(photo.StorageName)
-		if err != nil {
-			return model.Analysis{}, err
+		sourceType = "pdf"
+		contentType = "image/png"
+		ext = ".png"
+		storeData = pngBytes
+		displayName = sanitizeFilename(filename, ".pdf")
+		width = w
+		height = h
+	} else if ct, imgExt, ok := detectImageType(data); ok {
+		w, h, ok := decodeImageDimensions(ct, data)
+		if !ok {
+			return model.FloorPlan{}, ErrValidation
 		}
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				return model.Analysis{}, ErrNotFound
-			}
-			return model.Analysis{}, fmt.Errorf("read photo file: %w", err)
-		}
-		usedPhotoID = photo.ID
-		photoData = data
-		contentType = photo.ContentType
+		sourceType = "image"
+		contentType = ct
+		ext = imgExt
+		storeData = data
+		displayName = sanitizeFilename(filename, imgExt)
+		width = w
+		height = h
 	} else {
-		photos, err := s.repository.ListPhotos(ctx, defectID)
-		if err != nil {
-			return model.Analysis{}, err
-		}
-		if len(photos) > 0 {
-			latest := photos[len(photos)-1]
-			if fullPath, err := s.safePhotoPath(latest.StorageName); err == nil {
-				if data, err := os.ReadFile(fullPath); err == nil {
-					usedPhotoID = latest.ID
-					photoData = data
-					contentType = latest.ContentType
-				}
-			}
-		}
+		return model.FloorPlan{}, ErrValidation
 	}
 
-	result, err := s.analyzer.Analyze(ctx, defect, photoData, contentType)
+	var randomBytes [16]byte
+	if _, err := rand.Read(randomBytes[:]); err != nil {
+		return model.FloorPlan{}, fmt.Errorf("generate floor plan name: %w", err)
+	}
+	storageName := "plan_" + hex.EncodeToString(randomBytes[:]) + ext
+
+	if err := os.MkdirAll(s.uploadsDir, 0700); err != nil {
+		return model.FloorPlan{}, fmt.Errorf("create uploads directory: %w", err)
+	}
+	fullPath, err := s.safePhotoPath(storageName)
 	if err != nil {
-		return model.Analysis{}, err
+		return model.FloorPlan{}, err
 	}
-	result.DefectID = defectID
-	result.PhotoID = usedPhotoID
-	if result.Recommendations == nil {
-		result.Recommendations = make([]string, 0)
+	if err := os.WriteFile(fullPath, storeData, 0600); err != nil {
+		return model.FloorPlan{}, fmt.Errorf("write floor plan file: %w", err)
 	}
-	return s.repository.SaveAnalysis(ctx, result)
+
+	created, err := s.repository.CreateFloorPlan(ctx, model.FloorPlan{
+		ProjectID:    projectID,
+		Name:         name,
+		Level:        level,
+		OriginalName: displayName,
+		ContentType:  contentType,
+		SourceType:   sourceType,
+		Width:        width,
+		Height:       height,
+		SizeBytes:    int64(len(storeData)),
+		StorageName:  storageName,
+	})
+	if err != nil {
+		_ = os.Remove(fullPath)
+		return model.FloorPlan{}, err
+	}
+	return created, nil
 }
 
-const maxMultiAnalyzePhotos = 4
+func (s *DefectService) DeleteFloorPlan(ctx context.Context, id int64) error {
+	if id <= 0 {
+		return ErrNotFound
+	}
+	fp, err := s.repository.DeleteFloorPlan(ctx, id)
+	if err != nil {
+		return err
+	}
+	if fullPath, err := s.safePhotoPath(fp.StorageName); err == nil {
+		_ = os.Remove(fullPath)
+	}
+	return nil
+}
 
-func (s *DefectService) AnalyzeDefectAllPhotos(ctx context.Context, defectID int) (model.Analysis, error) {
+func (s *DefectService) SetDefectPin(ctx context.Context, defectID int, floorPlanID int64, pinX, pinY float64) (model.Defect, error) {
 	if defectID <= 0 {
-		return model.Analysis{}, ErrNotFound
+		return model.Defect{}, ErrNotFound
+	}
+	if floorPlanID < 0 {
+		return model.Defect{}, ErrValidation
+	}
+	if floorPlanID == 0 {
+		return s.repository.SetDefectPin(ctx, defectID, 0, 0, 0)
+	}
+	if !validPinCoord(pinX) || !validPinCoord(pinY) {
+		return model.Defect{}, ErrValidation
 	}
 	defect, err := s.repository.GetByID(ctx, defectID)
 	if err != nil {
-		return model.Analysis{}, err
+		return model.Defect{}, err
 	}
-	photos, err := s.repository.ListPhotos(ctx, defectID)
+	fp, err := s.repository.GetFloorPlan(ctx, floorPlanID)
 	if err != nil {
-		return model.Analysis{}, err
+		return model.Defect{}, err
 	}
-	if len(photos) > maxMultiAnalyzePhotos {
-		photos = photos[len(photos)-maxMultiAnalyzePhotos:]
+	fpProjectID := fp.ProjectID
+	if fpProjectID <= 0 {
+		fpProjectID = 1
 	}
-	inputs := make([]ai.PhotoInput, 0, len(photos))
-	for _, p := range photos {
-		fullPath, err := s.safePhotoPath(p.StorageName)
-		if err != nil {
-			continue
-		}
-		data, err := os.ReadFile(fullPath)
-		if err != nil {
-			continue
-		}
-		inputs = append(inputs, ai.PhotoInput{Data: data, ContentType: p.ContentType})
+	defectProjectID := defect.ProjectID
+	if defectProjectID <= 0 {
+		defectProjectID = 1
 	}
-
-	var result model.Analysis
-	if multi, ok := s.analyzer.(ai.MultiPhotoAnalyzer); ok {
-		result, err = multi.AnalyzePhotos(ctx, defect, inputs)
-	} else if len(inputs) > 0 {
-		last := inputs[len(inputs)-1]
-		result, err = s.analyzer.Analyze(ctx, defect, last.Data, last.ContentType)
-	} else {
-		result, err = s.analyzer.Analyze(ctx, defect, nil, "")
+	if fpProjectID != defectProjectID {
+		return model.Defect{}, ErrProjectMismatch
 	}
-	if err != nil {
-		return model.Analysis{}, err
-	}
-	result.DefectID = defectID
-	result.PhotoID = 0
-	if result.Recommendations == nil {
-		result.Recommendations = make([]string, 0)
-	}
-	return s.repository.SaveAnalysis(ctx, result)
+	return s.repository.SetDefectPin(ctx, defectID, floorPlanID, pinX, pinY)
 }
 
-func (s *DefectService) LatestAnalysis(ctx context.Context, defectID int) (*model.Analysis, error) {
-	if defectID <= 0 {
-		return nil, ErrNotFound
+func isPDF(data []byte) bool {
+	return len(data) >= 5 && bytes.Equal(data[:5], []byte("%PDF-"))
+}
+
+func renderPDFPageOne(ctx context.Context, pdfData []byte) ([]byte, int, int, error) {
+	tmpDir, err := os.MkdirTemp("", "siteinspect-pdf-*")
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("create temp dir for pdf: %w", err)
 	}
-	return s.repository.LatestAnalysis(ctx, defectID)
+	defer os.RemoveAll(tmpDir)
+
+	inPath := filepath.Join(tmpDir, "in.pdf")
+	if err := os.WriteFile(inPath, pdfData, 0600); err != nil {
+		return nil, 0, 0, fmt.Errorf("write temp pdf: %w", err)
+	}
+	outPrefix := filepath.Join(tmpDir, "page")
+
+	renderCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	cmd := exec.CommandContext(renderCtx, "/usr/bin/pdftoppm", "-png", "-r", "150", "-f", "1", "-l", "1", "-singlefile", inPath, outPrefix)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		if renderCtx.Err() != nil {
+			return nil, 0, 0, fmt.Errorf("pdf conversion timed out: %w", renderCtx.Err())
+		}
+		return nil, 0, 0, fmt.Errorf("%w: pdf conversion failed: %s", ErrValidation, strings.TrimSpace(string(out)))
+	}
+
+	pngBytes, err := os.ReadFile(outPrefix + ".png")
+	if err != nil {
+		return nil, 0, 0, fmt.Errorf("read rendered pdf png: %w", err)
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(pngBytes))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return nil, 0, 0, fmt.Errorf("%w: rendered pdf image invalid", ErrValidation)
+	}
+	return pngBytes, cfg.Width, cfg.Height, nil
+}
+
+func decodeImageDimensions(contentType string, data []byte) (int, int, bool) {
+	if contentType == "image/webp" {
+		w, h, ok := decodeWebPDimensions(data)
+		return w, h, ok
+	}
+	cfg, _, err := image.DecodeConfig(bytes.NewReader(data))
+	if err != nil || cfg.Width <= 0 || cfg.Height <= 0 {
+		return 0, 0, false
+	}
+	return cfg.Width, cfg.Height, true
+}
+
+func decodeWebPDimensions(data []byte) (int, int, bool) {
+	if len(data) < 16 || string(data[0:4]) != "RIFF" || string(data[8:12]) != "WEBP" {
+		return 0, 0, false
+	}
+	chunk := string(data[12:16])
+	switch chunk {
+	case "VP8 ":
+		if len(data) < 30 || data[23] != 0x9d || data[24] != 0x01 || data[25] != 0x2a {
+			return 0, 0, true
+		}
+		w := int(binary.LittleEndian.Uint16(data[26:28]) & 0x3fff)
+		h := int(binary.LittleEndian.Uint16(data[28:30]) & 0x3fff)
+		return w, h, true
+	case "VP8L":
+		if len(data) < 25 || data[20] != 0x2f {
+			return 0, 0, true
+		}
+		bits := binary.LittleEndian.Uint32(data[21:25])
+		w := int(bits&0x3fff) + 1
+		h := int((bits>>14)&0x3fff) + 1
+		return w, h, true
+	case "VP8X":
+		if len(data) < 30 {
+			return 0, 0, true
+		}
+		w := int(uint32(data[24])|uint32(data[25])<<8|uint32(data[26])<<16) + 1
+		h := int(uint32(data[27])|uint32(data[28])<<8|uint32(data[29])<<16) + 1
+		return w, h, true
+	default:
+		return 0, 0, true
+	}
+}
+
+func validPinCoord(v float64) bool {
+	return !math.IsNaN(v) && !math.IsInf(v, 0) && v >= 0 && v <= 1
+}
+
+func validFloorPlanName(value string) bool {
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) < 1 || utf8.RuneCountInString(value) > 120 {
+		return false
+	}
+	return strings.IndexFunc(value, unicode.IsControl) < 0
+}
+
+func validFloorPlanLevel(value string) bool {
+	if value == "" {
+		return true
+	}
+	if !utf8.ValidString(value) || utf8.RuneCountInString(value) > 80 {
+		return false
+	}
+	return strings.IndexFunc(value, unicode.IsControl) < 0
 }
 
 func (s *DefectService) safePhotoPath(storageName string) (string, error) {
@@ -630,7 +979,7 @@ func validPriority(value string) bool {
 
 func validStatus(value string) bool {
 	switch value {
-	case "Open", "In progress", "Resolved":
+	case "Open", "In progress", "Ready for review", "Resolved":
 		return true
 	default:
 		return false

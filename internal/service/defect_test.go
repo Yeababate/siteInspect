@@ -5,42 +5,51 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"image"
+	"image/color"
+	"image/png"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
 	"testing"
 
-	"siteinspect/internal/ai"
 	"siteinspect/internal/model"
 	"siteinspect/internal/repository"
 )
 
 type stubRepo struct {
-	defects        map[int]model.Defect
-	photos         map[int]model.Photo
-	notes          []model.Note
-	analyses       []model.Analysis
-	nextID         int
-	nextPhotoID    int
-	nextNoteID     int
-	nextAnalysisID int
-	lastCreate     model.Defect
-	lastFilter     model.DefectFilter
-	lastUpdate     model.DefectUpdate
-	called         bool
+	defects         map[int]model.Defect
+	photos          map[int]model.Photo
+	notes           []model.Note
+	floorPlans      map[int64]model.FloorPlan
+	projects        map[int64]model.Project
+	nextID          int
+	nextPhotoID     int
+	nextNoteID      int
+	nextFloorPlanID int64
+	nextProjectID   int64
+	lastCreate      model.Defect
+	lastFilter      model.DefectFilter
+	lastUpdate      model.DefectUpdate
+	called          bool
 }
 
 var _ repository.DefectRepository = (*stubRepo)(nil)
 
 func newStubRepo() *stubRepo {
 	return &stubRepo{
-		defects:        make(map[int]model.Defect),
-		photos:         make(map[int]model.Photo),
-		nextID:         1,
-		nextPhotoID:    1,
-		nextNoteID:     1,
-		nextAnalysisID: 1,
+		defects:    make(map[int]model.Defect),
+		photos:     make(map[int]model.Photo),
+		floorPlans: make(map[int64]model.FloorPlan),
+		projects: map[int64]model.Project{
+			1: {ID: 1, Name: "Main Site", Code: "SITE-01"},
+		},
+		nextID:          1,
+		nextPhotoID:     1,
+		nextNoteID:      1,
+		nextFloorPlanID: 1,
+		nextProjectID:   2,
 	}
 }
 
@@ -59,6 +68,34 @@ func (r *stubRepo) ListFiltered(_ context.Context, filter model.DefectFilter) ([
 	return make([]model.Defect, 0), nil
 }
 
+func (r *stubRepo) ListLocations(ctx context.Context) ([]string, error) {
+	return r.ListLocationsByProject(ctx, 0)
+}
+
+func (r *stubRepo) ListLocationsByProject(_ context.Context, projectID int64) ([]string, error) {
+	r.called = true
+	seen := make(map[string]string)
+	for _, d := range r.defects {
+		if projectID > 0 && d.ProjectID != projectID {
+			continue
+		}
+		trimmed := strings.TrimSpace(d.Location)
+		if trimmed == "" {
+			continue
+		}
+		key := strings.ToLower(trimmed)
+		if cur, ok := seen[key]; !ok || trimmed < cur {
+			seen[key] = trimmed
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for _, v := range seen {
+		out = append(out, v)
+	}
+	sort.Slice(out, func(i, j int) bool { return strings.ToLower(out[i]) < strings.ToLower(out[j]) })
+	return out, nil
+}
+
 func (r *stubRepo) GetByID(_ context.Context, id int) (model.Defect, error) {
 	r.called = true
 	d, ok := r.defects[id]
@@ -68,9 +105,20 @@ func (r *stubRepo) GetByID(_ context.Context, id int) (model.Defect, error) {
 	return d, nil
 }
 
-func (r *stubRepo) Summary(_ context.Context) (model.Summary, error) {
+func (r *stubRepo) Summary(ctx context.Context) (model.Summary, error) {
+	return r.SummaryByProject(ctx, 0)
+}
+
+func (r *stubRepo) SummaryByProject(_ context.Context, projectID int64) (model.Summary, error) {
 	r.called = true
-	return model.Summary{Total: len(r.defects)}, nil
+	total := 0
+	for _, d := range r.defects {
+		if projectID > 0 && d.ProjectID != projectID {
+			continue
+		}
+		total++
+	}
+	return model.Summary{Total: total}, nil
 }
 
 func (r *stubRepo) Create(_ context.Context, d model.Defect) (int64, error) {
@@ -115,6 +163,15 @@ func (r *stubRepo) Update(_ context.Context, id int, u model.DefectUpdate) (mode
 	if u.DueDate != nil {
 		d.DueDate = *u.DueDate
 	}
+	if u.FloorPlanID != nil {
+		d.FloorPlanID = *u.FloorPlanID
+	}
+	if u.PinX != nil {
+		d.PinX = *u.PinX
+	}
+	if u.PinY != nil {
+		d.PinY = *u.PinY
+	}
 	r.defects[id] = d
 	return d, nil
 }
@@ -138,13 +195,6 @@ func (r *stubRepo) Delete(_ context.Context, id int) error {
 		}
 	}
 	r.notes = kept
-	keptAnalyses := r.analyses[:0]
-	for _, a := range r.analyses {
-		if a.DefectID != id {
-			keptAnalyses = append(keptAnalyses, a)
-		}
-	}
-	r.analyses = keptAnalyses
 	return nil
 }
 
@@ -221,57 +271,128 @@ func (r *stubRepo) CreateNote(_ context.Context, n model.Note) (model.Note, erro
 	return n, nil
 }
 
-func (r *stubRepo) SaveAnalysis(_ context.Context, a model.Analysis) (model.Analysis, error) {
-	r.called = true
-	if _, ok := r.defects[a.DefectID]; !ok {
-		return model.Analysis{}, repository.ErrNotFound
-	}
-	a.ID = r.nextAnalysisID
-	r.nextAnalysisID++
-	if a.CreatedAt == "" {
-		a.CreatedAt = "2026-12-21 11:30:00"
-	}
-	if a.Recommendations == nil {
-		a.Recommendations = []string{}
-	}
-	r.analyses = append(r.analyses, a)
-	return a, nil
+func (r *stubRepo) ListFloorPlans(ctx context.Context) ([]model.FloorPlan, error) {
+	return r.ListFloorPlansByProject(ctx, 0)
 }
 
-func (r *stubRepo) LatestAnalysis(_ context.Context, defectID int) (*model.Analysis, error) {
+func (r *stubRepo) ListFloorPlansByProject(_ context.Context, projectID int64) ([]model.FloorPlan, error) {
 	r.called = true
-	if _, ok := r.defects[defectID]; !ok {
-		return nil, repository.ErrNotFound
+	out := make([]model.FloorPlan, 0, len(r.floorPlans))
+	for _, fp := range r.floorPlans {
+		if projectID > 0 && fp.ProjectID != projectID {
+			continue
+		}
+		out = append(out, fp)
 	}
-	for i := len(r.analyses) - 1; i >= 0; i-- {
-		if r.analyses[i].DefectID == defectID {
-			cp := r.analyses[i]
-			return &cp, nil
+	sort.Slice(out, func(i, j int) bool { return out[i].ID > out[j].ID })
+	return out, nil
+}
+
+func (r *stubRepo) GetFloorPlan(_ context.Context, id int64) (model.FloorPlan, error) {
+	r.called = true
+	fp, ok := r.floorPlans[id]
+	if !ok {
+		return model.FloorPlan{}, repository.ErrNotFound
+	}
+	return fp, nil
+}
+
+func (r *stubRepo) CreateFloorPlan(_ context.Context, fp model.FloorPlan) (model.FloorPlan, error) {
+	r.called = true
+	fp.ID = r.nextFloorPlanID
+	r.nextFloorPlanID++
+	if fp.CreatedAt == "" {
+		fp.CreatedAt = "2026-12-22 12:00:00"
+	}
+	fp.ImageURL = fmt.Sprintf("/api/floor-plans/%d/image", fp.ID)
+	r.floorPlans[fp.ID] = fp
+	return fp, nil
+}
+
+func (r *stubRepo) DeleteFloorPlan(_ context.Context, id int64) (model.FloorPlan, error) {
+	r.called = true
+	fp, ok := r.floorPlans[id]
+	if !ok {
+		return model.FloorPlan{}, repository.ErrNotFound
+	}
+	delete(r.floorPlans, id)
+	for did, d := range r.defects {
+		if d.FloorPlanID == id {
+			d.FloorPlanID = 0
+			d.PinX = 0
+			d.PinY = 0
+			r.defects[did] = d
 		}
 	}
-	return nil, nil
+	return fp, nil
 }
 
-type stubAnalyzer struct {
-	lastDefect      model.Defect
-	lastPhotoData   []byte
-	lastContentType string
-	calls           int
-	result          model.Analysis
-	err             error
-}
-
-var _ ai.Analyzer = (*stubAnalyzer)(nil)
-
-func (a *stubAnalyzer) Analyze(_ context.Context, defect model.Defect, photoData []byte, contentType string) (model.Analysis, error) {
-	a.calls++
-	a.lastDefect = defect
-	a.lastPhotoData = append([]byte(nil), photoData...)
-	a.lastContentType = contentType
-	if a.err != nil {
-		return model.Analysis{}, a.err
+func (r *stubRepo) SetDefectPin(_ context.Context, defectID int, floorPlanID int64, pinX, pinY float64) (model.Defect, error) {
+	r.called = true
+	d, ok := r.defects[defectID]
+	if !ok {
+		return model.Defect{}, repository.ErrNotFound
 	}
-	return a.result, nil
+	d.FloorPlanID = floorPlanID
+	d.PinX = pinX
+	d.PinY = pinY
+	r.defects[defectID] = d
+	return d, nil
+}
+
+func (r *stubRepo) ListProjects(_ context.Context) ([]model.Project, error) {
+	out := make([]model.Project, 0, len(r.projects))
+	for _, p := range r.projects {
+		out = append(out, p)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].ID < out[j].ID })
+	return out, nil
+}
+
+func (r *stubRepo) GetProject(_ context.Context, id int64) (model.Project, error) {
+	p, ok := r.projects[id]
+	if !ok {
+		return model.Project{}, repository.ErrNotFound
+	}
+	return p, nil
+}
+
+func (r *stubRepo) CreateProject(_ context.Context, p model.Project) (model.Project, error) {
+	p.ID = r.nextProjectID
+	r.nextProjectID++
+	r.projects[p.ID] = p
+	return p, nil
+}
+
+func (r *stubRepo) UpdateProject(_ context.Context, id int64, u model.ProjectUpdate) (model.Project, error) {
+	p, ok := r.projects[id]
+	if !ok {
+		return model.Project{}, repository.ErrNotFound
+	}
+	if u.Name != nil {
+		p.Name = *u.Name
+	}
+	if u.Code != nil {
+		p.Code = *u.Code
+	}
+	if u.Location != nil {
+		p.Location = *u.Location
+	}
+	if u.Archived != nil {
+		p.Archived = *u.Archived
+	}
+	r.projects[id] = p
+	return p, nil
+}
+
+func (r *stubRepo) CountActiveProjects(_ context.Context) (int, error) {
+	count := 0
+	for _, p := range r.projects {
+		if !p.Archived {
+			count++
+		}
+	}
+	return count, nil
 }
 
 func strPtr(s string) *string { return &s }
@@ -636,6 +757,55 @@ func TestListFilteredV2CategoryAndOverdue(t *testing.T) {
 	}
 }
 
+func TestListFilteredLocationAndListLocations(t *testing.T) {
+	ctx := context.Background()
+	repo := newStubRepo()
+	svc := New(repo)
+
+	if _, err := svc.ListFiltered(ctx, model.DefectFilter{Location: "  Level 01  "}); err != nil {
+		t.Fatalf("valid location filter failed: %v", err)
+	}
+	if repo.lastFilter.Location != "Level 01" {
+		t.Fatalf("forwarded Location = %q, want %q", repo.lastFilter.Location, "Level 01")
+	}
+
+	if _, err := svc.ListFiltered(ctx, model.DefectFilter{Location: "   "}); err != nil {
+		t.Fatalf("whitespace location filter failed: %v", err)
+	}
+	if repo.lastFilter.Location != "" {
+		t.Fatalf("whitespace Location = %q, want empty", repo.lastFilter.Location)
+	}
+
+	for _, bad := range []model.DefectFilter{
+		{Location: strings.Repeat("a", 161)},
+		{Location: "Level\n01"},
+		{Location: "Level\x0001"},
+		{Location: string([]byte{0xff, 0xfe})},
+	} {
+		repo.called = false
+		if _, err := svc.ListFiltered(ctx, bad); !errors.Is(err, ErrInvalidFilter) {
+			t.Fatalf("ListFiltered(%+v) err = %v, want ErrInvalidFilter", bad, err)
+		}
+		if repo.called {
+			t.Fatalf("repo should not be called on invalid location filter")
+		}
+	}
+
+	if _, err := svc.Create(ctx, model.Defect{Title: "A", Location: "Roof", Priority: "Low"}); err != nil {
+		t.Fatalf("Create 1: %v", err)
+	}
+	if _, err := svc.Create(ctx, model.Defect{Title: "B", Location: "Level 01", Priority: "High"}); err != nil {
+		t.Fatalf("Create 2: %v", err)
+	}
+	locs, err := svc.ListLocations(ctx)
+	if err != nil {
+		t.Fatalf("ListLocations: %v", err)
+	}
+	if len(locs) != 2 || locs[0] != "Level 01" || locs[1] != "Roof" {
+		t.Fatalf("ListLocations = %v, want [Level 01 Roof]", locs)
+	}
+}
+
 func TestServicePhotosLifecycleAndValidation(t *testing.T) {
 	ctx := context.Background()
 	uploadsDir := filepath.Join(t.TempDir(), "uploads")
@@ -834,119 +1004,162 @@ func TestServiceNotesAndAutoStatusChangeAudit(t *testing.T) {
 	}
 }
 
-func TestServiceAnalyzeDefectAndLatestAnalysis(t *testing.T) {
+func makeMinimalPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
+	img := image.NewRGBA(image.Rect(0, 0, w, h))
+	for y := 0; y < h; y++ {
+		for x := 0; x < w; x++ {
+			img.SetRGBA(x, y, color.RGBA{R: 240, G: 244, B: 248, A: 255})
+		}
+	}
+	var buf bytes.Buffer
+	if err := png.Encode(&buf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	return buf.Bytes()
+}
+
+func makeMinimalPDF() []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, 5)
+	offsets[1] = buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	offsets[2] = buf.Len()
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+	offsets[3] = buf.Len()
+	buf.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Contents 4 0 R >>\nendobj\n")
+	stream := "0.2 0.3 0.5 RG 2 w 10 10 180 130 re S\n"
+	offsets[4] = buf.Len()
+	fmt.Fprintf(&buf, "4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream)
+	xrefPos := buf.Len()
+	buf.WriteString("xref\n0 5\n0000000000 65535 f \n")
+	for i := 1; i <= 4; i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefPos)
+	return buf.Bytes()
+}
+
+func TestServiceFloorPlansUploadPDFImageAndPinning(t *testing.T) {
 	ctx := context.Background()
 	uploadsDir := filepath.Join(t.TempDir(), "uploads")
 	repo := newStubRepo()
-	analyzer := &stubAnalyzer{
-		result: model.Analysis{
-			Engine:            "local-cv",
-			CrackDetected:     true,
-			Severity:          "Moderate",
-			Confidence:        0.81,
-			CrackCoveragePct:  3.5,
-			Pattern:           "Linear / Structural",
-			SuggestedCategory: "Structural",
-			SuggestedPriority: "High",
-			SafetyFlag:        true,
-			SafetyNote:        "Inspect beam",
-			Summary:           "Detected crack",
-			Recommendations:   []string{"Measure width", "Install gauge", "Engage engineer"},
-		},
-	}
-	svc := NewWithDeps(repo, uploadsDir, analyzer)
+	svc := NewWithUploads(repo, uploadsDir)
 
-	// Invalid IDs <= 0 return ErrNotFound without hitting repo.
-	for _, badID := range []int{0, -1} {
-		repo.called = false
-		if _, err := svc.AnalyzeDefect(ctx, badID, 0); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("AnalyzeDefect(%d) err = %v, want ErrNotFound", badID, err)
-		}
-		if repo.called {
-			t.Fatalf("AnalyzeDefect(%d) should not hit repo", badID)
-		}
-		if _, err := svc.LatestAnalysis(ctx, badID); !errors.Is(err, ErrNotFound) {
-			t.Fatalf("LatestAnalysis(%d) err = %v, want ErrNotFound", badID, err)
-		}
-		if repo.called {
-			t.Fatalf("LatestAnalysis(%d) should not hit repo", badID)
-		}
-	}
-
-	// Missing defect returns ErrNotFound.
-	if _, err := svc.AnalyzeDefect(ctx, 999, 0); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("AnalyzeDefect(999) err = %v, want ErrNotFound", err)
-	}
-	if _, err := svc.LatestAnalysis(ctx, 999); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("LatestAnalysis(999) err = %v, want ErrNotFound", err)
-	}
-
-	id1, err := svc.Create(ctx, model.Defect{Title: "Beam crack", Location: "L2", Priority: "High", Category: "Structural"})
+	// Upload PNG floor plan.
+	pngBytes := makeMinimalPNG(t, 120, 80)
+	fpImg, err := svc.CreateFloorPlan(ctx, "  Ground Floor  ", "  Level 00  ", "../../plan.png", pngBytes)
 	if err != nil {
-		t.Fatalf("Create 1: %v", err)
+		t.Fatalf("CreateFloorPlan PNG: %v", err)
 	}
-	id2, err := svc.Create(ctx, model.Defect{Title: "Loose tile", Location: "Lobby", Priority: "Low", Category: "Finishing"})
-	if err != nil {
-		t.Fatalf("Create 2: %v", err)
-	}
-
-	// LatestAnalysis returns nil, nil before any analysis is saved.
-	none, err := svc.LatestAnalysis(ctx, int(id1))
-	if err != nil || none != nil {
-		t.Fatalf("LatestAnalysis before run = (%+v, %v), want (nil, nil)", none, err)
+	if fpImg.Name != "Ground Floor" || fpImg.Level != "Level 00" || fpImg.SourceType != "image" ||
+		fpImg.ContentType != "image/png" || fpImg.Width != 120 || fpImg.Height != 80 ||
+		!strings.HasPrefix(fpImg.StorageName, "plan_") || strings.Contains(fpImg.OriginalName, "/") {
+		t.Fatalf("unexpected image floor plan: %+v", fpImg)
 	}
 
-	// Text-only when defect has no photos.
-	textRes, err := svc.AnalyzeDefect(ctx, int(id1), 0)
+	// Upload real minimal PDF floor plan -> converted to PNG via pdftoppm.
+	pdfBytes := makeMinimalPDF()
+	fpPDF, err := svc.CreateFloorPlan(ctx, "Level 2 Blueprint", "Level 02", "level2.pdf", pdfBytes)
 	if err != nil {
-		t.Fatalf("AnalyzeDefect text-only: %v", err)
+		t.Fatalf("CreateFloorPlan PDF: %v", err)
 	}
-	if textRes.DefectID != int(id1) || textRes.PhotoID != 0 || len(analyzer.lastPhotoData) != 0 || analyzer.lastContentType != "" {
-		t.Fatalf("unexpected text-only analysis: res=%+v dataLen=%d ct=%q", textRes, len(analyzer.lastPhotoData), analyzer.lastContentType)
+	if fpPDF.SourceType != "pdf" || fpPDF.ContentType != "image/png" || fpPDF.Width <= 0 || fpPDF.Height <= 0 ||
+		!strings.HasPrefix(fpPDF.StorageName, "plan_") || !strings.HasSuffix(fpPDF.StorageName, ".png") {
+		t.Fatalf("unexpected pdf floor plan: %+v", fpPDF)
+	}
+	_, pdfImgPath, err := svc.GetFloorPlanImage(ctx, fpPDF.ID)
+	if err != nil {
+		t.Fatalf("GetFloorPlanImage PDF: %v", err)
+	}
+	renderedBytes, err := os.ReadFile(pdfImgPath)
+	if err != nil || len(renderedBytes) < 8 || !bytes.Equal(renderedBytes[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+		t.Fatalf("rendered PDF file is not valid PNG: err=%v len=%d", err, len(renderedBytes))
 	}
 
-	// Upload two photos to defect 1 and one photo to defect 2.
-	jpegBytes := []byte{0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 'J', 'F', 'I', 'F', 0x00, 0x01, 0x01}
-	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D}
-	p1, err := svc.AddPhoto(ctx, int(id1), "first.jpg", jpegBytes)
-	if err != nil {
-		t.Fatalf("AddPhoto p1: %v", err)
+	// Validation errors.
+	if _, err := svc.CreateFloorPlan(ctx, "   ", "", "a.png", pngBytes); !errors.Is(err, ErrValidation) {
+		t.Fatalf("blank name err = %v, want ErrValidation", err)
 	}
-	p2, err := svc.AddPhoto(ctx, int(id1), "second.png", pngBytes)
-	if err != nil {
-		t.Fatalf("AddPhoto p2: %v", err)
+	if _, err := svc.CreateFloorPlan(ctx, strings.Repeat("a", 121), "", "a.png", pngBytes); !errors.Is(err, ErrValidation) {
+		t.Fatalf("long name err = %v, want ErrValidation", err)
 	}
-	p3, err := svc.AddPhoto(ctx, int(id2), "other.jpg", jpegBytes)
-	if err != nil {
-		t.Fatalf("AddPhoto p3: %v", err)
+	if _, err := svc.CreateFloorPlan(ctx, "Plan", strings.Repeat("b", 81), "a.png", pngBytes); !errors.Is(err, ErrValidation) {
+		t.Fatalf("long level err = %v, want ErrValidation", err)
 	}
-
-	// Auto latest photo (photoID == 0) picks p2.
-	autoRes, err := svc.AnalyzeDefect(ctx, int(id1), 0)
-	if err != nil {
-		t.Fatalf("AnalyzeDefect auto latest photo: %v", err)
+	if _, err := svc.CreateFloorPlan(ctx, "Plan", "", "bad.txt", []byte("plain text")); !errors.Is(err, ErrValidation) {
+		t.Fatalf("invalid file type err = %v, want ErrValidation", err)
 	}
-	if autoRes.PhotoID != p2.ID || !bytes.Equal(analyzer.lastPhotoData, pngBytes) || analyzer.lastContentType != "image/png" {
-		t.Fatalf("auto latest photo mismatch: res=%+v ct=%q", autoRes, analyzer.lastContentType)
+	oversized := make([]byte, MaxFloorPlanBytes+1)
+	copy(oversized, pngBytes)
+	if _, err := svc.CreateFloorPlan(ctx, "Huge", "", "huge.png", oversized); !errors.Is(err, ErrFloorPlanTooLarge) {
+		t.Fatalf("oversized floor plan err = %v, want ErrFloorPlanTooLarge", err)
 	}
 
-	// Explicit photoID picks p1.
-	explicitRes, err := svc.AnalyzeDefect(ctx, int(id1), p1.ID)
+	// Create defect with pin on fpImg.
+	dID, err := svc.Create(ctx, model.Defect{
+		Title:       "Crack near door",
+		Location:    "Grid A1",
+		Priority:    "High",
+		FloorPlanID: fpImg.ID,
+		PinX:        0.3,
+		PinY:        0.7,
+	})
 	if err != nil {
-		t.Fatalf("AnalyzeDefect explicit photoID: %v", err)
+		t.Fatalf("Create pinned defect: %v", err)
 	}
-	if explicitRes.PhotoID != p1.ID || !bytes.Equal(analyzer.lastPhotoData, jpegBytes) || analyzer.lastContentType != "image/jpeg" {
-		t.Fatalf("explicit photo mismatch: res=%+v ct=%q", explicitRes, analyzer.lastContentType)
+	if _, err := svc.Create(ctx, model.Defect{
+		Title:       "Bad pin",
+		Location:    "Grid A1",
+		Priority:    "Low",
+		FloorPlanID: fpImg.ID,
+		PinX:        1.5,
+		PinY:        0.5,
+	}); !errors.Is(err, ErrValidation) {
+		t.Fatalf("out-of-range pin create err = %v, want ErrValidation", err)
+	}
+	if _, err := svc.Create(ctx, model.Defect{
+		Title:       "Missing plan",
+		Location:    "Grid A1",
+		Priority:    "Low",
+		FloorPlanID: 9999,
+		PinX:        0.5,
+		PinY:        0.5,
+	}); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing floor plan create err = %v, want ErrNotFound", err)
 	}
 
-	// LatestAnalysis returns the most recently saved analysis (explicitRes).
-	latest, err := svc.LatestAnalysis(ctx, int(id1))
-	if err != nil || latest == nil || latest.ID != explicitRes.ID || latest.PhotoID != p1.ID {
-		t.Fatalf("LatestAnalysis = (%+v, %v), want ID=%d PhotoID=%d", latest, err, explicitRes.ID, p1.ID)
+	// Move pin via SetDefectPin and validate bounds.
+	moved, err := svc.SetDefectPin(ctx, int(dID), fpPDF.ID, 0.45, 0.55)
+	if err != nil || moved.FloorPlanID != fpPDF.ID || moved.PinX != 0.45 || moved.PinY != 0.55 {
+		t.Fatalf("SetDefectPin move = (%+v, %v)", moved, err)
+	}
+	if _, err := svc.SetDefectPin(ctx, int(dID), fpPDF.ID, -0.1, 0.5); !errors.Is(err, ErrValidation) {
+		t.Fatalf("negative pin_x err = %v, want ErrValidation", err)
+	}
+	if _, err := svc.SetDefectPin(ctx, int(dID), 9999, 0.5, 0.5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("missing plan SetDefectPin err = %v, want ErrNotFound", err)
 	}
 
-	// Cross-defect photoID returns ErrNotFound.
-	if _, err := svc.AnalyzeDefect(ctx, int(id1), p3.ID); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("cross-defect AnalyzeDefect err = %v, want ErrNotFound", err)
+	// Delete fpPDF -> removes file on disk and clears defect pin.
+	if err := svc.DeleteFloorPlan(ctx, fpPDF.ID); err != nil {
+		t.Fatalf("DeleteFloorPlan: %v", err)
+	}
+	if _, err := os.Stat(pdfImgPath); !os.IsNotExist(err) {
+		t.Fatalf("expected floor plan file removed on delete, stat err = %v", err)
+	}
+	dAfter, err := svc.GetByID(ctx, int(dID))
+	if err != nil || dAfter.FloorPlanID != 0 || dAfter.PinX != 0 || dAfter.PinY != 0 {
+		t.Fatalf("expected pin cleared after plan delete, got %+v (err %v)", dAfter, err)
+	}
+
+	// Unpin via SetDefectPin(floor_plan_id = 0).
+	if _, err := svc.SetDefectPin(ctx, int(dID), fpImg.ID, 0.1, 0.9); err != nil {
+		t.Fatalf("re-pin: %v", err)
+	}
+	unpinned, err := svc.SetDefectPin(ctx, int(dID), 0, 0.5, 0.5)
+	if err != nil || unpinned.FloorPlanID != 0 || unpinned.PinX != 0 || unpinned.PinY != 0 {
+		t.Fatalf("unpin = (%+v, %v)", unpinned, err)
 	}
 }
