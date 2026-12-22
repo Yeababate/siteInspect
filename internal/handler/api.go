@@ -12,45 +12,85 @@ import (
 	"net/http"
 	"os"
 	"strconv"
+	"strings"
+	"time"
 
+	"siteinspect/internal/auth"
+	"siteinspect/internal/mailer"
 	"siteinspect/internal/model"
+	"siteinspect/internal/pdf"
 	"siteinspect/internal/service"
 )
 
 type API struct {
 	defects *service.DefectService
+	auth    *service.AuthService
+	mailer  *mailer.Mailer
+	origin  string
+	secure  bool
 }
 
-func NewAPI(defects *service.DefectService) *API {
-	return &API{defects: defects}
+func NewAPI(defects *service.DefectService, authSvc *service.AuthService, secure bool) *API {
+	return &API{defects: defects, auth: authSvc, secure: secure}
+}
+
+func (a *API) SetMailer(m *mailer.Mailer, origin string) {
+	a.mailer = m
+	a.origin = strings.TrimRight(strings.TrimSpace(origin), "/")
 }
 
 func (a *API) RegisterRoutes(mux *http.ServeMux) {
+	mux.HandleFunc("POST /api/auth/setup", a.authSetup)
+	mux.HandleFunc("POST /api/auth/login", a.authLogin)
+	mux.HandleFunc("POST /api/auth/logout", a.authLogout)
+	mux.HandleFunc("GET /api/auth/me", a.authMe)
+	mux.HandleFunc("POST /api/auth/password", a.authChangePassword)
+	mux.HandleFunc("POST /api/auth/accept-invite", a.authAcceptInvite)
+	mux.HandleFunc("POST /api/auth/forgot-password", a.authForgotPassword)
+	mux.HandleFunc("POST /api/auth/reset-password", a.authResetPassword)
+
+	mux.HandleFunc("GET /api/users", a.listUsers)
+	mux.HandleFunc("POST /api/users", a.createUser)
+	mux.HandleFunc("PATCH /api/users/{id}", a.updateUser)
+
+	mux.HandleFunc("GET /api/projects", a.listProjects)
+	mux.HandleFunc("POST /api/projects", a.createProject)
+	mux.HandleFunc("PATCH /api/projects/{id}", a.updateProject)
+	mux.HandleFunc("POST /api/projects/select", a.selectProject)
+
 	mux.HandleFunc("GET /api/defects", a.listDefects)
 	mux.HandleFunc("GET /api/defects/export.csv", a.exportCSV)
+	mux.HandleFunc("GET /api/defects/export.pdf", a.exportDefectsPDF)
 	mux.HandleFunc("POST /api/defects", a.createDefect)
 	mux.HandleFunc("GET /api/defects/{id}", a.getDefect)
 	mux.HandleFunc("PATCH /api/defects/{id}", a.updateDefect)
 	mux.HandleFunc("DELETE /api/defects/{id}", a.deleteDefect)
+	mux.HandleFunc("POST /api/defects/{id}/status", a.transitionDefectStatus)
 	mux.HandleFunc("GET /api/defects/{id}/photos", a.listPhotos)
 	mux.HandleFunc("POST /api/defects/{id}/photos", a.uploadPhoto)
 	mux.HandleFunc("GET /api/defects/{id}/photos/{photoId}", a.getPhoto)
 	mux.HandleFunc("DELETE /api/defects/{id}/photos/{photoId}", a.deletePhoto)
 	mux.HandleFunc("GET /api/defects/{id}/notes", a.listNotes)
 	mux.HandleFunc("POST /api/defects/{id}/notes", a.createNote)
-	mux.HandleFunc("POST /api/defects/{id}/analyze", a.analyzeDefect)
-	mux.HandleFunc("GET /api/defects/{id}/analysis", a.getAnalysis)
+	mux.HandleFunc("PUT /api/defects/{id}/pin", a.setDefectPin)
+	mux.HandleFunc("GET /api/floor-plans", a.listFloorPlans)
+	mux.HandleFunc("POST /api/floor-plans", a.uploadFloorPlan)
+	mux.HandleFunc("GET /api/floor-plans/{id}/image", a.getFloorPlanImage)
+	mux.HandleFunc("DELETE /api/floor-plans/{id}", a.deleteFloorPlan)
 	mux.HandleFunc("GET /api/summary", a.summary)
 }
 
 type createDefectRequest struct {
-	Title       string `json:"title"`
-	Location    string `json:"location"`
-	Description string `json:"description"`
-	Category    string `json:"category"`
-	Priority    string `json:"priority"`
-	Assignee    string `json:"assignee"`
-	DueDate     string `json:"due_date"`
+	Title       string  `json:"title"`
+	Location    string  `json:"location"`
+	Description string  `json:"description"`
+	Category    string  `json:"category"`
+	Priority    string  `json:"priority"`
+	Assignee    string  `json:"assignee"`
+	DueDate     string  `json:"due_date"`
+	FloorPlanID int64   `json:"floor_plan_id"`
+	PinX        float64 `json:"pin_x"`
+	PinY        float64 `json:"pin_y"`
 }
 
 type createNoteRequest struct {
@@ -58,9 +98,15 @@ type createNoteRequest struct {
 	Body   string `json:"body"`
 }
 
-type analyzeDefectRequest struct {
-	PhotoID   int  `json:"photo_id"`
-	AllPhotos bool `json:"all_photos"`
+type setPinRequest struct {
+	FloorPlanID int64   `json:"floor_plan_id"`
+	PinX        float64 `json:"pin_x"`
+	PinY        float64 `json:"pin_y"`
+}
+
+type statusTransitionRequest struct {
+	Status string `json:"status"`
+	Note   string `json:"note"`
 }
 
 func parseFilter(r *http.Request) (model.DefectFilter, error) {
@@ -78,6 +124,8 @@ func parseFilter(r *http.Request) (model.DefectFilter, error) {
 		Status:   q.Get("status"),
 		Priority: q.Get("priority"),
 		Category: q.Get("category"),
+		Location: q.Get("location"),
+		Assignee: q.Get("assignee"),
 		Overdue:  overdue,
 		Query:    q.Get("q"),
 	}, nil
@@ -89,6 +137,13 @@ func (a *API) listDefects(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+	filter.ProjectID = activeProject.ID
 	defects, err := a.defects.ListFiltered(r.Context(), filter)
 	if errors.Is(err, service.ErrInvalidFilter) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -99,18 +154,28 @@ func (a *API) listDefects(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load defects")
 		return
 	}
-	summary, err := a.defects.Summary(r.Context())
+	summary, err := a.defects.SummaryByProject(r.Context(), activeProject.ID)
 	if err != nil {
 		slog.Error("load summary failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load summary")
 		return
 	}
+	locations, err := a.defects.ListLocationsByProject(r.Context(), activeProject.ID)
+	if err != nil {
+		slog.Error("load locations failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load locations")
+		return
+	}
 	if defects == nil {
 		defects = make([]model.Defect, 0)
 	}
+	if locations == nil {
+		locations = make([]string, 0)
+	}
 	writeJSON(w, http.StatusOK, map[string]any{
-		"defects": defects,
-		"summary": summary,
+		"defects":   defects,
+		"locations": locations,
+		"summary":   summary,
 	})
 }
 
@@ -120,6 +185,13 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+	filter.ProjectID = activeProject.ID
 	defects, err := a.defects.ListFiltered(r.Context(), filter)
 	if errors.Is(err, service.ErrInvalidFilter) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -190,13 +262,189 @@ func csvSafe(value string) string {
 	}
 }
 
+func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
+	filter, err := parseFilter(r)
+	if errors.Is(err, service.ErrInvalidFilter) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+	filter.ProjectID = activeProject.ID
+	defects, err := a.defects.ListFiltered(r.Context(), filter)
+	if errors.Is(err, service.ErrInvalidFilter) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err != nil {
+		slog.Error("export pdf defects failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
+	plans, err := a.defects.ListFloorPlansByProject(r.Context(), activeProject.ID)
+	if err != nil {
+		slog.Error("export pdf floor plans failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
+	const maxPDFEmbedBytes = 20 << 20
+	const maxPDFDefectPhotos = 4
+
+	planByID := make(map[int64]model.FloorPlan, len(plans))
+	for _, fp := range plans {
+		planByID[fp.ID] = fp
+	}
+
+	var summary model.Summary
+	summary.Total = len(defects)
+	pinsByPlan := make(map[int64][]model.Defect)
+	items := make([]pdf.DefectItem, 0, len(defects))
+	for _, d := range defects {
+		switch d.Status {
+		case "Open":
+			summary.Open++
+		case "In progress":
+			summary.InProgress++
+		case "Ready for review":
+			summary.ReadyForReview++
+		case "Resolved":
+			summary.Resolved++
+		}
+		if d.Priority == "High" && d.Status != "Resolved" {
+			summary.HighOpen++
+		}
+		if d.Overdue {
+			summary.Overdue++
+		}
+		notes, err := a.defects.ListNotes(r.Context(), d.ID)
+		if err != nil {
+			slog.Error("export pdf defect notes failed", "defect_id", d.ID, "error", err)
+			writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+			return
+		}
+		photos, err := a.defects.ListPhotos(r.Context(), d.ID)
+		if err != nil {
+			slog.Error("export pdf defect photos failed", "defect_id", d.ID, "error", err)
+			writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+			return
+		}
+		var embeddedPhotos []pdf.EmbeddedImage
+		for _, ph := range photos {
+			if len(embeddedPhotos) >= maxPDFDefectPhotos {
+				break
+			}
+			_, filePath, err := a.defects.GetPhoto(r.Context(), d.ID, ph.ID)
+			if err != nil {
+				continue
+			}
+			info, err := os.Stat(filePath)
+			if err != nil || info.IsDir() || info.Size() > maxPDFEmbedBytes {
+				continue
+			}
+			data, err := os.ReadFile(filePath)
+			if err != nil {
+				continue
+			}
+			embeddedPhotos = append(embeddedPhotos, pdf.EmbeddedImage{
+				Caption: ph.Filename,
+				Data:    data,
+			})
+		}
+
+		var fpName string
+		if d.FloorPlanID > 0 {
+			if fp, ok := planByID[d.FloorPlanID]; ok {
+				fpName = fp.Name
+				pinsByPlan[d.FloorPlanID] = append(pinsByPlan[d.FloorPlanID], d)
+			}
+		}
+
+		items = append(items, pdf.DefectItem{
+			Defect:        d,
+			FloorPlanName: fpName,
+			NotesCount:    len(notes),
+			Photos:        embeddedPhotos,
+		})
+	}
+
+	floorPlans := make([]pdf.FloorPlanSection, 0, len(pinsByPlan))
+	for _, fp := range plans {
+		pins := pinsByPlan[fp.ID]
+		if len(pins) == 0 {
+			continue
+		}
+		_, filePath, err := a.defects.GetFloorPlanImage(r.Context(), fp.ID)
+		if err != nil {
+			continue
+		}
+		info, err := os.Stat(filePath)
+		if err != nil || info.IsDir() || info.Size() > maxPDFEmbedBytes {
+			continue
+		}
+		data, err := os.ReadFile(filePath)
+		if err != nil {
+			continue
+		}
+		floorPlans = append(floorPlans, pdf.FloorPlanSection{
+			Name:      fp.Name,
+			Level:     fp.Level,
+			ImageData: data,
+			Pins:      pins,
+		})
+	}
+
+	var preparedBy string
+	if user, ok := auth.UserFromContext(r.Context()); ok {
+		preparedBy = user.DisplayName
+	}
+
+	pdfBytes, err := pdf.Generate(pdf.Report{
+		ProjectName:     activeProject.Name,
+		ProjectCode:     activeProject.Code,
+		ProjectLocation: activeProject.Location,
+		PreparedBy:      preparedBy,
+		GeneratedAt:     time.Now().UTC().Format("2006-01-02 15:04 UTC"),
+		FilterSummary:   buildFilterSummary(filter),
+		Summary:         summary,
+		FloorPlans:      floorPlans,
+		Defects:         items,
+	})
+	if err != nil {
+		slog.Error("generate pdf report failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to generate PDF report")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/pdf")
+	w.Header().Set("Content-Disposition", `attachment; filename="siteinspect-defects.pdf"`)
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = w.Write(pdfBytes)
+	}
+}
+
 func (a *API) createDefect(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
 	var req createDefectRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
 	id, err := a.defects.Create(r.Context(), model.Defect{
+		ProjectID:   activeProject.ID,
 		Title:       req.Title,
 		Location:    req.Location,
 		Description: req.Description,
@@ -204,9 +452,20 @@ func (a *API) createDefect(w http.ResponseWriter, r *http.Request) {
 		Priority:    req.Priority,
 		Assignee:    req.Assignee,
 		DueDate:     req.DueDate,
+		FloorPlanID: req.FloorPlanID,
+		PinX:        req.PinX,
+		PinY:        req.PinY,
 	})
+	if errors.Is(err, service.ErrProjectMismatch) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
 	if errors.Is(err, service.ErrValidation) {
 		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Floor plan not found")
 		return
 	}
 	if err != nil {
@@ -220,7 +479,7 @@ func (a *API) createDefect(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load created defect")
 		return
 	}
-	summary, err := a.defects.Summary(r.Context())
+	summary, err := a.defects.SummaryByProject(r.Context(), defect.ProjectID)
 	if err != nil {
 		slog.Error("load summary failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load summary")
@@ -256,6 +515,9 @@ func (a *API) getDefect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) updateDefect(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
 	id, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
@@ -267,7 +529,7 @@ func (a *API) updateDefect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defect, err := a.defects.Update(r.Context(), id, update)
-	if errors.Is(err, service.ErrEmptyUpdate) {
+	if errors.Is(err, service.ErrEmptyUpdate) || errors.Is(err, service.ErrProjectMismatch) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
@@ -284,7 +546,7 @@ func (a *API) updateDefect(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to update defect")
 		return
 	}
-	summary, err := a.defects.Summary(r.Context())
+	summary, err := a.defects.SummaryByProject(r.Context(), defect.ProjectID)
 	if err != nil {
 		slog.Error("load summary failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load summary")
@@ -298,6 +560,9 @@ func (a *API) updateDefect(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) deleteDefect(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
 	id, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
@@ -315,6 +580,52 @@ func (a *API) deleteDefect(w http.ResponseWriter, r *http.Request) {
 	}
 	slog.Info("defect deleted", "defect_id", id)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) transitionDefectStatus(w http.ResponseWriter, r *http.Request) {
+	actor, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector, model.RoleContractor)
+	if !ok {
+		return
+	}
+	id, ok := parseID(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
+		return
+	}
+	var req statusTransitionRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeDecodeError(w, err)
+		return
+	}
+	defect, err := a.defects.TransitionStatus(r.Context(), id, actor, req.Status, req.Note)
+	if errors.Is(err, service.ErrForbidden) {
+		writeAPIError(w, http.StatusForbidden, "forbidden", err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrValidation) {
+		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Provide a valid status and optional note (up to 1000 characters)")
+		return
+	}
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Defect not found")
+		return
+	}
+	if err != nil {
+		slog.Error("transition defect status failed", "defect_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to update defect status")
+		return
+	}
+	summary, err := a.defects.SummaryByProject(r.Context(), defect.ProjectID)
+	if err != nil {
+		slog.Error("load summary failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load summary")
+		return
+	}
+	slog.Info("defect status transitioned", "defect_id", id, "status", defect.Status, "actor", actor.Username)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"defect":  defect,
+		"summary": summary,
+	})
 }
 
 func (a *API) listPhotos(w http.ResponseWriter, r *http.Request) {
@@ -342,6 +653,9 @@ func (a *API) listPhotos(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) uploadPhoto(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector, model.RoleContractor); !ok {
+		return
+	}
 	id, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
@@ -451,6 +765,9 @@ func (a *API) getPhoto(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) deletePhoto(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
 	defectID, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
@@ -500,6 +817,10 @@ func (a *API) listNotes(w http.ResponseWriter, r *http.Request) {
 }
 
 func (a *API) createNote(w http.ResponseWriter, r *http.Request) {
+	actor, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector, model.RoleContractor)
+	if !ok {
+		return
+	}
 	id, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
@@ -510,7 +831,11 @@ func (a *API) createNote(w http.ResponseWriter, r *http.Request) {
 		writeDecodeError(w, err)
 		return
 	}
-	note, err := a.defects.AddNote(r.Context(), id, req.Author, req.Body)
+	author := actor.DisplayName
+	if author == "" {
+		author = req.Author
+	}
+	note, err := a.defects.AddNote(r.Context(), id, author, req.Body)
 	if errors.Is(err, service.ErrValidation) {
 		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Enter a note body (1–1000 characters) and an optional author (up to 80 characters)")
 		return
@@ -530,79 +855,203 @@ func (a *API) createNote(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func (a *API) analyzeDefect(w http.ResponseWriter, r *http.Request) {
+func (a *API) listFloorPlans(w http.ResponseWriter, r *http.Request) {
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+	plans, err := a.defects.ListFloorPlansByProject(r.Context(), activeProject.ID)
+	if err != nil {
+		slog.Error("list floor plans failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load floor plans")
+		return
+	}
+	if plans == nil {
+		plans = make([]model.FloorPlan, 0)
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"floor_plans": plans,
+	})
+}
+
+func (a *API) uploadFloorPlan(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
+	contentType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil || contentType != "multipart/form-data" {
+		writeAPIError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be multipart/form-data")
+		return
+	}
+	if err := r.ParseMultipartForm(service.MaxFloorPlanBytes); err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Floor plan exceeds 25 MiB limit")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid multipart form")
+		return
+	}
+	if r.MultipartForm != nil {
+		defer r.MultipartForm.RemoveAll()
+	}
+	name := r.FormValue("name")
+	level := r.FormValue("level")
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Missing file form field")
+		return
+	}
+	defer file.Close()
+
+	data, err := io.ReadAll(io.LimitReader(file, service.MaxFloorPlanBytes+1))
+	if err != nil {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", "Floor plan exceeds 25 MiB limit")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Unable to read floor plan upload")
+		return
+	}
+
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+
+	plan, err := a.defects.CreateFloorPlanInProject(r.Context(), activeProject.ID, name, level, header.Filename, data)
+	if errors.Is(err, service.ErrFloorPlanTooLarge) {
+		writeAPIError(w, http.StatusRequestEntityTooLarge, "payload_too_large", err.Error())
+		return
+	}
+	if errors.Is(err, service.ErrValidation) {
+		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Provide a name (1–120 chars), optional level (up to 80 chars), and a valid PDF, PNG, JPEG, or WebP file (up to 25 MiB)")
+		return
+	}
+	if err != nil {
+		slog.Error("upload floor plan failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to save floor plan")
+		return
+	}
+	slog.Info("floor plan uploaded", "floor_plan_id", plan.ID, "source_type", plan.SourceType)
+	w.Header().Set("Location", plan.ImageURL)
+	writeJSON(w, http.StatusCreated, map[string]any{
+		"floor_plan": plan,
+	})
+}
+
+func (a *API) getFloorPlanImage(w http.ResponseWriter, r *http.Request) {
+	id, ok := parseID(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid floor plan ID")
+		return
+	}
+	plan, filePath, err := a.defects.GetFloorPlanImage(r.Context(), int64(id))
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Floor plan not found")
+		return
+	}
+	if err != nil {
+		slog.Error("get floor plan image failed", "floor_plan_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load floor plan image")
+		return
+	}
+	file, err := os.Open(filePath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			writeAPIError(w, http.StatusNotFound, "not_found", "Floor plan image not found")
+			return
+		}
+		slog.Error("open floor plan file failed", "floor_plan_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load floor plan image")
+		return
+	}
+	defer file.Close()
+
+	w.Header().Set("Content-Type", plan.ContentType)
+	w.Header().Set("Content-Disposition", "inline")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	if r.Method != http.MethodHead {
+		_, _ = io.Copy(w, file)
+	}
+}
+
+func (a *API) deleteFloorPlan(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
+	id, ok := parseID(r)
+	if !ok {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid floor plan ID")
+		return
+	}
+	err := a.defects.DeleteFloorPlan(r.Context(), int64(id))
+	if errors.Is(err, service.ErrNotFound) {
+		writeAPIError(w, http.StatusNotFound, "not_found", "Floor plan not found")
+		return
+	}
+	if err != nil {
+		slog.Error("delete floor plan failed", "floor_plan_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to delete floor plan")
+		return
+	}
+	slog.Info("floor plan deleted", "floor_plan_id", id)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (a *API) setDefectPin(w http.ResponseWriter, r *http.Request) {
+	if _, ok := requireRole(w, r, model.RoleAdmin, model.RoleInspector); !ok {
+		return
+	}
 	id, ok := parseID(r)
 	if !ok {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
 		return
 	}
-	var req analyzeDefectRequest
+	var req setPinRequest
 	if err := decodeJSON(r, &req); err != nil {
 		writeDecodeError(w, err)
 		return
 	}
-	if req.PhotoID < 0 {
-		writeAPIError(w, http.StatusBadRequest, "bad_request", "photo_id must be a non-negative integer")
-		return
-	}
-	if req.AllPhotos && req.PhotoID > 0 {
-		writeAPIError(w, http.StatusBadRequest, "bad_request", "Specify either photo_id or all_photos, not both")
-		return
-	}
-	var (
-		analysis model.Analysis
-		err      error
-	)
-	if req.AllPhotos {
-		analysis, err = a.defects.AnalyzeDefectAllPhotos(r.Context(), id)
-	} else {
-		analysis, err = a.defects.AnalyzeDefect(r.Context(), id, req.PhotoID)
-	}
-	if errors.Is(err, service.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "not_found", "Defect or photo not found")
+	defect, err := a.defects.SetDefectPin(r.Context(), id, req.FloorPlanID, req.PinX, req.PinY)
+	if errors.Is(err, service.ErrProjectMismatch) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
 		return
 	}
 	if errors.Is(err, service.ErrValidation) {
-		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid analysis parameters")
+		writeAPIError(w, http.StatusUnprocessableEntity, "validation_error", "Pin coordinates must be between 0 and 1 with a valid floor_plan_id")
 		return
 	}
-	if err != nil {
-		slog.Error("analyze defect failed", "defect_id", id, "photo_id", req.PhotoID, "error", err)
-		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to analyze defect")
-		return
-	}
-	if analysis.Recommendations == nil {
-		analysis.Recommendations = make([]string, 0)
-	}
-	slog.Info("defect analyzed", "defect_id", id, "photo_id", analysis.PhotoID, "engine", analysis.Engine, "crack_detected", analysis.CrackDetected)
-	writeJSON(w, http.StatusOK, map[string]any{
-		"analysis": analysis,
-	})
-}
-
-func (a *API) getAnalysis(w http.ResponseWriter, r *http.Request) {
-	id, ok := parseID(r)
-	if !ok {
-		writeAPIError(w, http.StatusBadRequest, "bad_request", "Invalid defect ID")
-		return
-	}
-	analysis, err := a.defects.LatestAnalysis(r.Context(), id)
 	if errors.Is(err, service.ErrNotFound) {
-		writeAPIError(w, http.StatusNotFound, "not_found", "Defect not found")
+		writeAPIError(w, http.StatusNotFound, "not_found", "Defect or floor plan not found")
 		return
 	}
 	if err != nil {
-		slog.Error("get analysis failed", "defect_id", id, "error", err)
-		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load analysis")
+		slog.Error("set defect pin failed", "defect_id", id, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to update defect pin")
 		return
 	}
+	slog.Info("defect pin updated", "defect_id", id, "floor_plan_id", defect.FloorPlanID)
 	writeJSON(w, http.StatusOK, map[string]any{
-		"analysis": analysis,
+		"defect": defect,
 	})
 }
 
 func (a *API) summary(w http.ResponseWriter, r *http.Request) {
-	summary, err := a.defects.Summary(r.Context())
+	activeProject, _, err := resolveActiveProject(r, a.defects, a.secure)
+	if err != nil {
+		slog.Error("resolve active project failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load project")
+		return
+	}
+	summary, err := a.defects.SummaryByProject(r.Context(), activeProject.ID)
 	if err != nil {
 		slog.Error("load summary failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load summary")

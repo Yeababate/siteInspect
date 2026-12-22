@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/csv"
 	"encoding/json"
+	"fmt"
 	"image"
 	"image/color"
 	"image/png"
@@ -33,10 +34,13 @@ type apiErrorEnvelope struct {
 }
 
 type apiEnv struct {
-	repo       *repository.SQLite
-	uploadsDir string
-	handler    http.Handler
-	cookie     *http.Cookie
+	repo          *repository.SQLite
+	authSvc       *service.AuthService
+	api           *API
+	uploadsDir    string
+	handler       http.Handler
+	cookie        *http.Cookie
+	sessionCookie *http.Cookie
 }
 
 func newAPIEnv(t *testing.T) *apiEnv {
@@ -50,31 +54,63 @@ func newAPIEnv(t *testing.T) *apiEnv {
 
 	uploadsDir := filepath.Join(tmp, "uploads")
 	svc := service.NewWithUploads(repo, uploadsDir)
+	authSvc := service.NewAuthService(repo)
 	pages, err := New(svc, "../../templates")
 	if err != nil {
 		t.Fatalf("handler.New: %v", err)
 	}
-	api := NewAPI(svc)
+	pages.SetAuthService(authSvc)
+	api := NewAPI(svc, authSvc, false)
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", pages.Home)
+	mux.HandleFunc("GET /{$}", pages.Landing)
+	mux.HandleFunc("GET /overview", pages.Overview)
 	mux.HandleFunc("GET /defects", pages.Defects)
 	mux.HandleFunc("POST /defects", pages.CreateDefect)
+	mux.HandleFunc("GET /floor-plans", pages.FloorPlans)
+	mux.HandleFunc("GET /team", pages.Team)
+	mux.HandleFunc("GET /login", pages.Login)
+	mux.HandleFunc("GET /setup", pages.Setup)
 	api.RegisterRoutes(mux)
 
-	secured := middleware.Security(mux, "http://example.com", "", "")
+	secured := middleware.Security(middleware.RequireAuth(mux, authSvc, false), "http://example.com")
 
-	// Bootstrap CSRF cookie with a safe API request.
+	// Bootstrap CSRF cookie with a public GET, then complete initial inspector setup.
 	rr := httptest.NewRecorder()
 	secured.ServeHTTP(rr, httptest.NewRequest(http.MethodGet, "http://example.com/api/summary", nil))
-	if rr.Code != http.StatusOK {
-		t.Fatalf("bootstrap GET /api/summary: %d %s", rr.Code, rr.Body.String())
+	if rr.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 before setup, got %d %s", rr.Code, rr.Body.String())
 	}
-	cookies := rr.Result().Cookies()
-	if len(cookies) == 0 {
-		t.Fatal("expected CSRF cookie on GET /api/summary")
+	var csrfCookie *http.Cookie
+	for _, c := range rr.Result().Cookies() {
+		if c.Name == "siteinspect_csrf" {
+			csrfCookie = c
+		}
 	}
-	return &apiEnv{repo: repo, uploadsDir: uploadsDir, handler: secured, cookie: cookies[0]}
+	if csrfCookie == nil {
+		t.Fatal("expected CSRF cookie on initial GET")
+	}
+
+	setupReq := httptest.NewRequest(http.MethodPost, "http://example.com/api/auth/setup", strings.NewReader(`{"display_name":"Inspector","username":"inspector","password":"password123"}`))
+	setupReq.Header.Set("Content-Type", "application/json")
+	setupReq.Header.Set("Origin", "http://example.com")
+	setupReq.Header.Set("X-CSRF-Token", csrfCookie.Value)
+	setupReq.AddCookie(csrfCookie)
+	setupRR := httptest.NewRecorder()
+	secured.ServeHTTP(setupRR, setupReq)
+	if setupRR.Code != http.StatusCreated {
+		t.Fatalf("bootstrap setup failed: %d %s", setupRR.Code, setupRR.Body.String())
+	}
+	var sessCookie *http.Cookie
+	for _, c := range setupRR.Result().Cookies() {
+		if c.Name == "siteinspect_session" {
+			sessCookie = c
+		}
+	}
+	if sessCookie == nil {
+		t.Fatal("expected session cookie after setup")
+	}
+	return &apiEnv{repo: repo, authSvc: authSvc, uploadsDir: uploadsDir, handler: secured, cookie: csrfCookie, sessionCookie: sessCookie}
 }
 
 func (e *apiEnv) doMultipart(t *testing.T, target, fieldName, filename string, data []byte) *httptest.ResponseRecorder {
@@ -98,6 +134,9 @@ func (e *apiEnv) doMultipart(t *testing.T, target, fieldName, filename string, d
 	req.Header.Set("Origin", "http://example.com")
 	req.Header.Set("X-CSRF-Token", e.cookie.Value)
 	req.AddCookie(e.cookie)
+	if e.sessionCookie != nil {
+		req.AddCookie(e.sessionCookie)
+	}
 	rr := httptest.NewRecorder()
 	e.handler.ServeHTTP(rr, req)
 	return rr
@@ -111,6 +150,9 @@ func (e *apiEnv) doJSON(method, target, body string) *httptest.ResponseRecorder 
 	req := httptest.NewRequest(method, "http://example.com"+target, reader)
 	req.Header.Set("Origin", "http://example.com")
 	req.AddCookie(e.cookie)
+	if e.sessionCookie != nil {
+		req.AddCookie(e.sessionCookie)
+	}
 	if method != http.MethodGet && method != http.MethodHead && method != http.MethodOptions {
 		req.Header.Set("X-CSRF-Token", e.cookie.Value)
 		if method != http.MethodDelete {
@@ -411,6 +453,7 @@ func TestAPIDeleteDefectAndSummary(t *testing.T) {
 	req.Header.Set("Origin", "http://example.com")
 	req.Header.Set("X-CSRF-Token", env.cookie.Value)
 	req.AddCookie(env.cookie)
+	req.AddCookie(env.sessionCookie)
 	rr := httptest.NewRecorder()
 	env.handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusNoContent {
@@ -444,9 +487,10 @@ func TestAPIDeleteDefectAndSummary(t *testing.T) {
 func TestHTMLRoutesBackwardsCompatibilityAndCSRFMeta(t *testing.T) {
 	env := newAPIEnv(t)
 
-	for _, path := range []string{"/", "/defects"} {
+	for _, path := range []string{"/", "/overview", "/defects"} {
 		req := httptest.NewRequest(http.MethodGet, "http://example.com"+path, nil)
 		req.AddCookie(env.cookie)
+		req.AddCookie(env.sessionCookie)
 		rr := httptest.NewRecorder()
 		env.handler.ServeHTTP(rr, req)
 		if rr.Code != http.StatusOK {
@@ -468,6 +512,7 @@ func TestHTMLRoutesBackwardsCompatibilityAndCSRFMeta(t *testing.T) {
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	req.Header.Set("Origin", "http://example.com")
 	req.AddCookie(env.cookie)
+	req.AddCookie(env.sessionCookie)
 	rr := httptest.NewRecorder()
 	env.handler.ServeHTTP(rr, req)
 	if rr.Code != http.StatusSeeOther {
@@ -663,6 +708,71 @@ func TestAPIExportCSVAndFormulaInjection(t *testing.T) {
 	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/export.csv?overdue=invalid", ""), http.StatusBadRequest, "bad_request")
 }
 
+func TestAPIExportPDF(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+	yesterday := time.Now().UTC().AddDate(0, 0, -1).Format("2006-01-02")
+
+	if _, err := env.repo.Create(ctx, model.Defect{
+		Title:       "Exposed conduit (zone A)",
+		Location:    "Level 01",
+		Description: "Needs protective sleeve",
+		Priority:    "High",
+		Category:    "Safety",
+		Assignee:    "Bob",
+		DueDate:     yesterday,
+	}); err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	if _, err := env.repo.Create(ctx, model.Defect{
+		Title:       "Minor scuff",
+		Location:    "Lobby",
+		Description: "Paint touch-up",
+		Priority:    "Low",
+		Category:    "General",
+	}); err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+
+	rr := env.doJSON(http.MethodGet, "/api/defects/export.pdf", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects/export.pdf: %d %s", rr.Code, rr.Body.String())
+	}
+	if ct := rr.Header().Get("Content-Type"); ct != "application/pdf" {
+		t.Fatalf("Content-Type = %q, want application/pdf", ct)
+	}
+	if cd := rr.Header().Get("Content-Disposition"); cd != `attachment; filename="siteinspect-defects.pdf"` {
+		t.Fatalf("Content-Disposition = %q", cd)
+	}
+	if nosniff := rr.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+		t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
+	}
+	body := rr.Body.Bytes()
+	if !bytes.HasPrefix(body, []byte("%PDF-1.4")) {
+		t.Fatalf("expected %%PDF-1.4 prefix, got %q", string(body[:min(16, len(body))]))
+	}
+	if !bytes.HasSuffix(bytes.TrimSpace(body), []byte("%%EOF")) {
+		t.Fatalf("expected %%%%EOF suffix")
+	}
+	pdfText := string(body)
+	if !strings.Contains(pdfText, `Exposed conduit \(zone A\)`) || !strings.Contains(pdfText, "Minor scuff") {
+		t.Fatalf("PDF missing seeded defect titles")
+	}
+
+	// Filtered export excludes non-matching defects.
+	filteredRR := env.doJSON(http.MethodGet, "/api/defects/export.pdf?category=Safety&overdue=true", "")
+	if filteredRR.Code != http.StatusOK {
+		t.Fatalf("filtered PDF: %d %s", filteredRR.Code, filteredRR.Body.String())
+	}
+	fText := filteredRR.Body.String()
+	if !strings.Contains(fText, `Exposed conduit \(zone A\)`) || strings.Contains(fText, "Minor scuff") {
+		t.Fatalf("filtered PDF contents unexpected")
+	}
+
+	// Invalid filter returns 400 JSON error envelope.
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/export.pdf?overdue=invalid", ""), http.StatusBadRequest, "bad_request")
+}
+
 func TestAPIPhotosUploadStreamDeleteAndDefectCleanup(t *testing.T) {
 	env := newAPIEnv(t)
 	ctx := context.Background()
@@ -808,7 +918,7 @@ func TestAPINotesAndAutoStatusChange(t *testing.T) {
 	// Unknown JSON field -> 400; blank body or too-long author -> 422; missing defect -> 404.
 	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"hi","extra":1}`), http.StatusBadRequest, "bad_request")
 	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"   "}`), http.StatusUnprocessableEntity, "validation_error")
-	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"author":"`+strings.Repeat("a", 81)+`","body":"hi"}`), http.StatusUnprocessableEntity, "validation_error")
+	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/notes", `{"body":"`+strings.Repeat("a", 1001)+`"}`), http.StatusUnprocessableEntity, "validation_error")
 	assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/999/notes", `{"body":"hi"}`), http.StatusNotFound, "not_found")
 
 	// PATCH changing status appends a status_change audit note; PATCH with same status does not.
@@ -837,44 +947,47 @@ func TestAPINotesAndAutoStatusChange(t *testing.T) {
 	}
 }
 
-func makeTestPNG(t *testing.T, withCrack bool) []byte {
+func (e *apiEnv) doMultipartWithFields(t *testing.T, target string, fields map[string]string, fileField, filename string, data []byte) *httptest.ResponseRecorder {
 	t.Helper()
-	const w, h = 160, 160
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	for k, v := range fields {
+		if err := mw.WriteField(k, v); err != nil {
+			t.Fatalf("WriteField(%s): %v", k, err)
+		}
+	}
+	if fileField != "" {
+		part, err := mw.CreateFormFile(fileField, filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatalf("write multipart data: %v", err)
+		}
+	}
+	if err := mw.Close(); err != nil {
+		t.Fatalf("close multipart writer: %v", err)
+	}
+	req := httptest.NewRequest(http.MethodPost, "http://example.com"+target, &buf)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Origin", "http://example.com")
+	req.Header.Set("X-CSRF-Token", e.cookie.Value)
+	req.AddCookie(e.cookie)
+	if e.sessionCookie != nil {
+		req.AddCookie(e.sessionCookie)
+	}
+	rr := httptest.NewRecorder()
+	e.handler.ServeHTTP(rr, req)
+	return rr
+}
+
+func makeFloorPlanPNG(t *testing.T, w, h int) []byte {
+	t.Helper()
 	img := image.NewRGBA(image.Rect(0, 0, w, h))
-	bg := color.RGBA{R: 205, G: 205, B: 205, A: 255}
+	bg := color.RGBA{R: 235, G: 240, B: 245, A: 255}
 	for y := 0; y < h; y++ {
 		for x := 0; x < w; x++ {
 			img.SetRGBA(x, y, bg)
-		}
-	}
-	if withCrack {
-		crack := color.RGBA{R: 20, G: 20, B: 20, A: 255}
-		y := 48
-		for x := 10; x < 150; x++ {
-			switch x % 7 {
-			case 0, 1:
-				y++
-			case 3:
-				y--
-			case 5:
-				y++
-			}
-			if y < 10 {
-				y = 10
-			}
-			if y > h-12 {
-				y = h - 12
-			}
-			for dy := -1; dy <= 1; dy++ {
-				img.SetRGBA(x, y+dy, crack)
-			}
-			if x >= 60 && x <= 125 {
-				by := y - (x-60)/2
-				if by >= 8 && by < h-8 {
-					img.SetRGBA(x, by, crack)
-					img.SetRGBA(x, by+1, crack)
-				}
-			}
 		}
 	}
 	var buf bytes.Buffer
@@ -884,145 +997,330 @@ func makeTestPNG(t *testing.T, withCrack bool) []byte {
 	return buf.Bytes()
 }
 
-func TestAPIAnalyzeDefectAndGetAnalysis(t *testing.T) {
-	t.Run("text-only, synthetic crack PNG, explicit photo_id, and persistence", func(t *testing.T) {
+func makeFloorPlanPDF() []byte {
+	var buf bytes.Buffer
+	buf.WriteString("%PDF-1.4\n")
+	offsets := make([]int, 5)
+	offsets[1] = buf.Len()
+	buf.WriteString("1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n")
+	offsets[2] = buf.Len()
+	buf.WriteString("2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n")
+	offsets[3] = buf.Len()
+	buf.WriteString("3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 150] /Contents 4 0 R >>\nendobj\n")
+	stream := "0.1 0.2 0.4 RG 2 w 15 15 170 120 re S\n"
+	offsets[4] = buf.Len()
+	fmt.Fprintf(&buf, "4 0 obj\n<< /Length %d >>\nstream\n%sendstream\nendobj\n", len(stream), stream)
+	xrefPos := buf.Len()
+	buf.WriteString("xref\n0 5\n0000000000 65535 f \n")
+	for i := 1; i <= 4; i++ {
+		fmt.Fprintf(&buf, "%010d 00000 n \n", offsets[i])
+	}
+	fmt.Fprintf(&buf, "trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n", xrefPos)
+	return buf.Bytes()
+}
+
+func TestAPIFloorPlansAndDefectPinning(t *testing.T) {
+	t.Run("upload PNG and PDF floor plans, stream images, pin/move/unpin, and delete", func(t *testing.T) {
 		env := newAPIEnv(t)
-		ctx := context.Background()
 
-		if _, err := env.repo.Create(ctx, model.Defect{
-			Title:       "Concrete beam crack",
-			Location:    "Level 02, column B4",
-			Description: "Visible dark fissure across slab edge",
-			Priority:    "Medium",
-			Category:    "General",
-		}); err != nil {
-			t.Fatalf("seed 1: %v", err)
+		// Empty floor plans list returns [] (never null).
+		emptyRR := env.doJSON(http.MethodGet, "/api/floor-plans", "")
+		if emptyRR.Code != http.StatusOK || strings.Contains(emptyRR.Body.String(), `"floor_plans":null`) {
+			t.Fatalf("GET empty floor plans: %d %s", emptyRR.Code, emptyRR.Body.String())
 		}
 
-		// GET /api/defects/1/analysis before running -> {"analysis": null}.
-		beforeRR := env.doJSON(http.MethodGet, "/api/defects/1/analysis", "")
-		if beforeRR.Code != http.StatusOK {
-			t.Fatalf("GET analysis before run: %d %s", beforeRR.Code, beforeRR.Body.String())
+		// Upload PNG floor plan.
+		pngBytes := makeFloorPlanPNG(t, 160, 120)
+		upPNG := env.doMultipartWithFields(t, "/api/floor-plans", map[string]string{
+			"name":  "Ground Floor",
+			"level": "Level 00",
+		}, "file", "ground.png", pngBytes)
+		if upPNG.Code != http.StatusCreated {
+			t.Fatalf("POST PNG floor plan: %d %s", upPNG.Code, upPNG.Body.String())
 		}
-		assertJSONContentType(t, beforeRR)
-		var getResp struct {
-			Analysis *model.Analysis `json:"analysis"`
+		assertJSONContentType(t, upPNG)
+		if strings.Contains(upPNG.Body.String(), "storage_name") {
+			t.Fatalf("storage_name must not be exposed: %s", upPNG.Body.String())
 		}
-		if err := json.Unmarshal(beforeRR.Body.Bytes(), &getResp); err != nil {
-			t.Fatalf("unmarshal before analysis: %v", err)
+		var fpResp struct {
+			FloorPlan model.FloorPlan `json:"floor_plan"`
 		}
-		if getResp.Analysis != nil {
-			t.Fatalf("expected nil analysis before run, got %+v", getResp.Analysis)
+		if err := json.Unmarshal(upPNG.Body.Bytes(), &fpResp); err != nil {
+			t.Fatalf("unmarshal png floor plan: %v", err)
 		}
-
-		// POST {} with no photos runs text-only analysis and persists it.
-		textRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{}`)
-		if textRR.Code != http.StatusOK {
-			t.Fatalf("POST text-only analyze: %d %s", textRR.Code, textRR.Body.String())
-		}
-		assertJSONContentType(t, textRR)
-		var analyzeResp struct {
-			Analysis model.Analysis `json:"analysis"`
-		}
-		if err := json.Unmarshal(textRR.Body.Bytes(), &analyzeResp); err != nil {
-			t.Fatalf("unmarshal text-only analyze: %v", err)
-		}
-		if analyzeResp.Analysis.DefectID != 1 || analyzeResp.Analysis.PhotoID != 0 || analyzeResp.Analysis.Engine != "local-cv" || len(analyzeResp.Analysis.Recommendations) < 3 {
-			t.Fatalf("unexpected text-only analysis: %+v", analyzeResp.Analysis)
+		fp1 := fpResp.FloorPlan
+		if fp1.ID != 1 || fp1.SourceType != "image" || fp1.ContentType != "image/png" || fp1.Width != 160 || fp1.Height != 120 || fp1.ImageURL != "/api/floor-plans/1/image" {
+			t.Fatalf("unexpected png floor plan: %+v", fp1)
 		}
 
-		// Upload smooth gray PNG (photo 1) and synthetic crack PNG (photo 2).
-		smoothPNG := makeTestPNG(t, false)
-		crackPNG := makeTestPNG(t, true)
-		if up1 := env.doMultipart(t, "/api/defects/1/photos", "photo", "smooth.png", smoothPNG); up1.Code != http.StatusCreated {
-			t.Fatalf("upload smooth png: %d %s", up1.Code, up1.Body.String())
+		// Upload real minimal PDF floor plan -> converted to PNG.
+		upPDF := env.doMultipartWithFields(t, "/api/floor-plans", map[string]string{
+			"name":  "Level 2 Structural",
+			"level": "Level 02",
+		}, "file", "level2.pdf", makeFloorPlanPDF())
+		if upPDF.Code != http.StatusCreated {
+			t.Fatalf("POST PDF floor plan: %d %s", upPDF.Code, upPDF.Body.String())
 		}
-		if up2 := env.doMultipart(t, "/api/defects/1/photos", "photo", "crack.png", crackPNG); up2.Code != http.StatusCreated {
-			t.Fatalf("upload crack png: %d %s", up2.Code, up2.Body.String())
+		if err := json.Unmarshal(upPDF.Body.Bytes(), &fpResp); err != nil {
+			t.Fatalf("unmarshal pdf floor plan: %v", err)
 		}
-
-		// POST {} auto-selects latest photo (photo 2, cracked PNG) -> crack_detected: true.
-		crackRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{}`)
-		if crackRR.Code != http.StatusOK {
-			t.Fatalf("POST crack analyze: %d %s", crackRR.Code, crackRR.Body.String())
-		}
-		if err := json.Unmarshal(crackRR.Body.Bytes(), &analyzeResp); err != nil {
-			t.Fatalf("unmarshal crack analyze: %v", err)
-		}
-		if analyzeResp.Analysis.PhotoID != 2 || !analyzeResp.Analysis.CrackDetected || analyzeResp.Analysis.Severity == "None" || analyzeResp.Analysis.Confidence <= 0 {
-			t.Fatalf("expected crack detected on photo 2, got %+v", analyzeResp.Analysis)
+		fp2 := fpResp.FloorPlan
+		if fp2.ID != 2 || fp2.SourceType != "pdf" || fp2.ContentType != "image/png" || fp2.Width <= 0 || fp2.Height <= 0 || fp2.ImageURL != "/api/floor-plans/2/image" {
+			t.Fatalf("unexpected pdf floor plan: %+v", fp2)
 		}
 
-		// GET /api/defects/1/analysis returns the persisted crack analysis.
-		afterRR := env.doJSON(http.MethodGet, "/api/defects/1/analysis", "")
-		if afterRR.Code != http.StatusOK {
-			t.Fatalf("GET analysis after crack run: %d %s", afterRR.Code, afterRR.Body.String())
+		// Stream converted PDF floor plan image with security headers.
+		imgRR := env.doJSON(http.MethodGet, fp2.ImageURL, "")
+		if imgRR.Code != http.StatusOK {
+			t.Fatalf("GET %s: %d %s", fp2.ImageURL, imgRR.Code, imgRR.Body.String())
 		}
-		if err := json.Unmarshal(afterRR.Body.Bytes(), &getResp); err != nil {
-			t.Fatalf("unmarshal persisted analysis: %v", err)
+		if ct := imgRR.Header().Get("Content-Type"); ct != "image/png" {
+			t.Fatalf("Content-Type = %q, want image/png", ct)
 		}
-		if getResp.Analysis == nil || getResp.Analysis.ID != analyzeResp.Analysis.ID || !getResp.Analysis.CrackDetected || getResp.Analysis.PhotoID != 2 {
-			t.Fatalf("persisted analysis mismatch: %+v", getResp.Analysis)
+		if nosniff := imgRR.Header().Get("X-Content-Type-Options"); nosniff != "nosniff" {
+			t.Fatalf("X-Content-Type-Options = %q, want nosniff", nosniff)
+		}
+		if len(imgRR.Body.Bytes()) < 8 || !bytes.Equal(imgRR.Body.Bytes()[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n'}) {
+			t.Fatalf("streamed PDF floor plan image is not valid PNG")
 		}
 
-		// POST explicit photo_id: 1 (smooth PNG) -> crack_detected: false.
-		explicitRR := env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":1}`)
-		if explicitRR.Code != http.StatusOK {
-			t.Fatalf("POST explicit photo_id analyze: %d %s", explicitRR.Code, explicitRR.Body.String())
+		// Create defect pinned to fp1 via POST /api/defects.
+		createRR := env.doJSON(http.MethodPost, "/api/defects", `{"title":"Slab crack","location":"Level 00","priority":"High","floor_plan_id":1,"pin_x":0.25,"pin_y":0.75}`)
+		if createRR.Code != http.StatusCreated {
+			t.Fatalf("POST pinned defect: %d %s", createRR.Code, createRR.Body.String())
 		}
-		if err := json.Unmarshal(explicitRR.Body.Bytes(), &analyzeResp); err != nil {
-			t.Fatalf("unmarshal explicit analyze: %v", err)
+		var defectResp struct {
+			Defect model.Defect `json:"defect"`
 		}
-		if analyzeResp.Analysis.PhotoID != 1 || analyzeResp.Analysis.CrackDetected || analyzeResp.Analysis.Severity != "None" {
-			t.Fatalf("expected no crack on smooth photo 1, got %+v", analyzeResp.Analysis)
+		if err := json.Unmarshal(createRR.Body.Bytes(), &defectResp); err != nil {
+			t.Fatalf("unmarshal created defect: %v", err)
+		}
+		if defectResp.Defect.FloorPlanID != 1 || defectResp.Defect.PinX != 0.25 || defectResp.Defect.PinY != 0.75 {
+			t.Fatalf("unexpected created pinned defect: %+v", defectResp.Defect)
+		}
+
+		// Move pin to fp2 via PUT /api/defects/1/pin.
+		putRR := env.doJSON(http.MethodPut, "/api/defects/1/pin", `{"floor_plan_id":2,"pin_x":0.6,"pin_y":0.4}`)
+		if putRR.Code != http.StatusOK {
+			t.Fatalf("PUT pin: %d %s", putRR.Code, putRR.Body.String())
+		}
+		if err := json.Unmarshal(putRR.Body.Bytes(), &defectResp); err != nil {
+			t.Fatalf("unmarshal put pin: %v", err)
+		}
+		if defectResp.Defect.FloorPlanID != 2 || defectResp.Defect.PinX != 0.6 || defectResp.Defect.PinY != 0.4 {
+			t.Fatalf("unexpected moved pin: %+v", defectResp.Defect)
+		}
+
+		// Delete fp2 -> 204 and clears defect 1's pin.
+		delRR := env.doJSON(http.MethodDelete, "/api/floor-plans/2", "")
+		if delRR.Code != http.StatusNoContent {
+			t.Fatalf("DELETE floor plan 2: %d %s", delRR.Code, delRR.Body.String())
+		}
+		getDefectRR := env.doJSON(http.MethodGet, "/api/defects/1", "")
+		if getDefectRR.Code != http.StatusOK {
+			t.Fatalf("GET defect 1 after plan delete: %d %s", getDefectRR.Code, getDefectRR.Body.String())
+		}
+		var defectAfterResp struct {
+			Defect model.Defect `json:"defect"`
+		}
+		if err := json.Unmarshal(getDefectRR.Body.Bytes(), &defectAfterResp); err != nil {
+			t.Fatalf("unmarshal defect 1: %v", err)
+		}
+		if defectAfterResp.Defect.FloorPlanID != 0 || defectAfterResp.Defect.PinX != 0 || defectAfterResp.Defect.PinY != 0 {
+			t.Fatalf("expected pin cleared after deleting floor plan 2, got %+v", defectAfterResp.Defect)
+		}
+
+		// Re-pin via PATCH and unpin via PUT floor_plan_id=0.
+		patchRR := env.doJSON(http.MethodPatch, "/api/defects/1", `{"floor_plan_id":1,"pin_x":0.5,"pin_y":0.5}`)
+		if patchRR.Code != http.StatusOK {
+			t.Fatalf("PATCH pin: %d %s", patchRR.Code, patchRR.Body.String())
+		}
+		unpinRR := env.doJSON(http.MethodPut, "/api/defects/1/pin", `{"floor_plan_id":0,"pin_x":0,"pin_y":0}`)
+		if unpinRR.Code != http.StatusOK {
+			t.Fatalf("PUT unpin: %d %s", unpinRR.Code, unpinRR.Body.String())
+		}
+		var unpinResp struct {
+			Defect model.Defect `json:"defect"`
+		}
+		if err := json.Unmarshal(unpinRR.Body.Bytes(), &unpinResp); err != nil {
+			t.Fatalf("unmarshal unpin: %v", err)
+		}
+		if unpinResp.Defect.FloorPlanID != 0 || unpinResp.Defect.PinX != 0 || unpinResp.Defect.PinY != 0 {
+			t.Fatalf("expected unpinned defect, got %+v", unpinResp.Defect)
 		}
 	})
 
-	t.Run("error handling and CSRF protection", func(t *testing.T) {
+	t.Run("validation, not found, and CSRF protection", func(t *testing.T) {
 		env := newAPIEnv(t)
 		ctx := context.Background()
-
 		if _, err := env.repo.Create(ctx, model.Defect{Title: "Defect 1", Location: "L1", Priority: "High"}); err != nil {
 			t.Fatalf("seed 1: %v", err)
 		}
-		if _, err := env.repo.Create(ctx, model.Defect{Title: "Defect 2", Location: "L2", Priority: "Low"}); err != nil {
-			t.Fatalf("seed 2: %v", err)
-		}
-		if up := env.doMultipart(t, "/api/defects/2/photos", "photo", "other.png", makeTestPNG(t, false)); up.Code != http.StatusCreated {
-			t.Fatalf("upload photo for defect 2: %d %s", up.Code, up.Body.String())
+		up := env.doMultipartWithFields(t, "/api/floor-plans", map[string]string{"name": "Plan A"}, "file", "a.png", makeFloorPlanPNG(t, 40, 40))
+		if up.Code != http.StatusCreated {
+			t.Fatalf("seed floor plan: %d %s", up.Code, up.Body.String())
 		}
 
-		// Missing CSRF token -> 403 forbidden.
-		req := httptest.NewRequest(http.MethodPost, "http://example.com/api/defects/1/analyze", strings.NewReader(`{}`))
+		// Missing CSRF on PUT /api/defects/1/pin -> 403.
+		req := httptest.NewRequest(http.MethodPut, "http://example.com/api/defects/1/pin", strings.NewReader(`{"floor_plan_id":1,"pin_x":0.5,"pin_y":0.5}`))
 		req.Header.Set("Origin", "http://example.com")
 		req.Header.Set("Content-Type", "application/json")
 		req.AddCookie(env.cookie)
+		req.AddCookie(env.sessionCookie)
 		csrfRR := httptest.NewRecorder()
 		env.handler.ServeHTTP(csrfRR, req)
 		assertAPIError(t, csrfRR, http.StatusForbidden, "forbidden")
 
-		// Bad JSON, unknown field, trailing JSON, negative photo_id -> 400 bad_request.
-		for _, body := range []string{
-			`{"unknown":1}`,
-			`{"photo_id":-1}`,
-			`{malformed`,
-			`{}{}`,
-		} {
-			assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", body), http.StatusBadRequest, "bad_request")
-		}
+		// Invalid pin coordinates -> 422.
+		assertAPIError(t, env.doJSON(http.MethodPut, "/api/defects/1/pin", `{"floor_plan_id":1,"pin_x":1.2,"pin_y":0.5}`), http.StatusUnprocessableEntity, "validation_error")
+		assertAPIError(t, env.doJSON(http.MethodPut, "/api/defects/1/pin", `{"floor_plan_id":1,"pin_x":0.5,"pin_y":-0.1}`), http.StatusUnprocessableEntity, "validation_error")
 
-		// Invalid defect IDs -> 400 bad_request.
-		for _, path := range []string{"/api/defects/abc/analyze", "/api/defects/0/analyze", "/api/defects/-2/analyze"} {
-			assertAPIError(t, env.doJSON(http.MethodPost, path, `{}`), http.StatusBadRequest, "bad_request")
-		}
-		for _, path := range []string{"/api/defects/abc/analysis", "/api/defects/0/analysis"} {
-			assertAPIError(t, env.doJSON(http.MethodGet, path, ""), http.StatusBadRequest, "bad_request")
-		}
+		// Missing defect or floor plan -> 404.
+		assertAPIError(t, env.doJSON(http.MethodPut, "/api/defects/999/pin", `{"floor_plan_id":1,"pin_x":0.5,"pin_y":0.5}`), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodPut, "/api/defects/1/pin", `{"floor_plan_id":999,"pin_x":0.5,"pin_y":0.5}`), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodGet, "/api/floor-plans/999/image", ""), http.StatusNotFound, "not_found")
+		assertAPIError(t, env.doJSON(http.MethodDelete, "/api/floor-plans/999", ""), http.StatusNotFound, "not_found")
 
-		// Missing defect or missing/cross-defect photo -> 404 not_found.
-		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/999/analyze", `{}`), http.StatusNotFound, "not_found")
-		assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/999/analysis", ""), http.StatusNotFound, "not_found")
-		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":999}`), http.StatusNotFound, "not_found")
-		assertAPIError(t, env.doJSON(http.MethodPost, "/api/defects/1/analyze", `{"photo_id":1}`), http.StatusNotFound, "not_found")
+		// Invalid floor plan upload (missing name / invalid file type) -> 422.
+		assertAPIError(t, env.doMultipartWithFields(t, "/api/floor-plans", map[string]string{"name": ""}, "file", "a.png", makeFloorPlanPNG(t, 20, 20)), http.StatusUnprocessableEntity, "validation_error")
+		assertAPIError(t, env.doMultipartWithFields(t, "/api/floor-plans", map[string]string{"name": "Bad"}, "file", "bad.txt", []byte("not an image")), http.StatusUnprocessableEntity, "validation_error")
 	})
+}
+
+func TestAPILocationFilterAndLocationsList(t *testing.T) {
+	env := newAPIEnv(t)
+
+	// Empty state must include "locations":[] (never null).
+	emptyRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if emptyRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects empty: %d %s", emptyRR.Code, emptyRR.Body.String())
+	}
+	if strings.Contains(emptyRR.Body.String(), `"locations":null`) {
+		t.Fatalf("expected non-null empty locations array, got %s", emptyRR.Body.String())
+	}
+	var resp struct {
+		Defects   []model.Defect `json:"defects"`
+		Locations []string       `json:"locations"`
+		Summary   model.Summary  `json:"summary"`
+	}
+	if err := json.Unmarshal(emptyRR.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal empty response: %v", err)
+	}
+	if resp.Locations == nil || len(resp.Locations) != 0 {
+		t.Fatalf("expected empty non-nil locations, got %#v", resp.Locations)
+	}
+
+	// Seed defects across multiple locations (including case variant).
+	ctx := context.Background()
+	id1, err := env.repo.Create(ctx, model.Defect{
+		Title:    "Column crack",
+		Location: "Level 01",
+		Category: "Structural",
+		Priority: "High",
+	})
+	if err != nil {
+		t.Fatalf("seed 1: %v", err)
+	}
+	id2, err := env.repo.Create(ctx, model.Defect{
+		Title:    "Switch plate loose",
+		Location: "level 01",
+		Category: "Electrical",
+		Priority: "Low",
+	})
+	if err != nil {
+		t.Fatalf("seed 2: %v", err)
+	}
+	resolved := "Resolved"
+	if _, err := env.repo.Update(ctx, int(id2), model.DefectUpdate{Status: &resolved}); err != nil {
+		t.Fatalf("resolve 2: %v", err)
+	}
+	_, err = env.repo.Create(ctx, model.Defect{
+		Title:    "Duct rattle",
+		Location: "Level 02",
+		Category: "HVAC",
+		Priority: "Medium",
+	})
+	if err != nil {
+		t.Fatalf("seed 3: %v", err)
+	}
+	_, err = env.repo.Create(ctx, model.Defect{
+		Title:    "Flashing gap",
+		Location: "Roof",
+		Category: "Structural",
+		Priority: "High",
+	})
+	if err != nil {
+		t.Fatalf("seed 4: %v", err)
+	}
+
+	wantLocs := []string{"Level 01", "Level 02", "Roof"}
+	checkLocs := func(t *testing.T, got []string) {
+		t.Helper()
+		if len(got) != len(wantLocs) {
+			t.Fatalf("locations = %v, want %v", got, wantLocs)
+		}
+		for i := range wantLocs {
+			if got[i] != wantLocs[i] {
+				t.Fatalf("locations[%d] = %q, want %q (full: %v)", i, got[i], wantLocs[i], got)
+			}
+		}
+	}
+
+	// Unfiltered GET returns all 4 defects and sorted distinct locations.
+	allRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if allRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects: %d %s", allRR.Code, allRR.Body.String())
+	}
+	if err := json.Unmarshal(allRR.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal all: %v", err)
+	}
+	if len(resp.Defects) != 4 {
+		t.Fatalf("len(defects) = %d, want 4", len(resp.Defects))
+	}
+	checkLocs(t, resp.Locations)
+
+	// Filtering by ?location=Level+01 returns only Level 01 defects (case-insensitive)
+	// while still returning all 3 locations in "locations".
+	locRR := env.doJSON(http.MethodGet, "/api/defects?location="+url.QueryEscape("Level 01"), "")
+	if locRR.Code != http.StatusOK {
+		t.Fatalf("GET location=Level 01: %d %s", locRR.Code, locRR.Body.String())
+	}
+	if err := json.Unmarshal(locRR.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal location filter: %v", err)
+	}
+	if len(resp.Defects) != 2 {
+		t.Fatalf("len(defects) = %d, want 2 (got %+v)", len(resp.Defects), resp.Defects)
+	}
+	checkLocs(t, resp.Locations)
+
+	// Combined filter: location + status + priority + category + q.
+	comboPath := "/api/defects?location=" + url.QueryEscape("  level 01  ") + "&status=Open&priority=High&category=Structural&q=crack"
+	comboRR := env.doJSON(http.MethodGet, comboPath, "")
+	if comboRR.Code != http.StatusOK {
+		t.Fatalf("GET combined: %d %s", comboRR.Code, comboRR.Body.String())
+	}
+	if err := json.Unmarshal(comboRR.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal combined: %v", err)
+	}
+	if len(resp.Defects) != 1 || resp.Defects[0].ID != int(id1) {
+		t.Fatalf("combined filter got %+v, want only id %d", resp.Defects, id1)
+	}
+	checkLocs(t, resp.Locations)
+
+	// CSV export respects ?location= filter.
+	csvRR := env.doJSON(http.MethodGet, "/api/defects/export.csv?location="+url.QueryEscape("Level 01"), "")
+	if csvRR.Code != http.StatusOK {
+		t.Fatalf("GET export.csv?location=Level 01: %d %s", csvRR.Code, csvRR.Body.String())
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(csvRR.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(csvRows) != 3 {
+		t.Fatalf("CSV rows = %d, want 3 (header + 2 Level 01 defects)", len(csvRows))
+	}
+
+	// Invalid ?location= parameter -> 400 bad_request.
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects?location="+strings.Repeat("a", 161), ""), http.StatusBadRequest, "bad_request")
+	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects?location=bad%00loc", ""), http.StatusBadRequest, "bad_request")
 }

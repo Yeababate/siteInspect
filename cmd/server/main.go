@@ -15,8 +15,8 @@ import (
 	"syscall"
 	"time"
 
-	"siteinspect/internal/ai"
 	"siteinspect/internal/handler"
+	"siteinspect/internal/mailer"
 	"siteinspect/internal/middleware"
 	"siteinspect/internal/repository"
 	"siteinspect/internal/service"
@@ -46,45 +46,88 @@ func run() error {
 	}
 	defer repo.Close()
 	uploadsDir := env("UPLOADS_DIR", "uploads")
-	ollamaURL := strings.TrimSpace(os.Getenv("OLLAMA_URL"))
-	ollamaModel := strings.TrimSpace(os.Getenv("OLLAMA_MODEL"))
-	effectiveOllamaModel := ollamaModel
-	if ollamaURL != "" && effectiveOllamaModel == "" {
-		effectiveOllamaModel = "gemma3:4b"
+	defects := service.NewWithUploads(repo, uploadsDir)
+	authSvc := service.NewAuthService(repo)
+	if err := authSvc.BootstrapInitialInspector(context.Background(), username, password); err != nil {
+		return fmt.Errorf("bootstrap initial inspector: %w", err)
 	}
-	analyzer := ai.NewWithConfig(ai.Config{
-		GeminiAPIKey: os.Getenv("GEMINI_API_KEY"),
-		GeminiModel:  env("GEMINI_MODEL", "gemini-2.5-pro"),
-		OllamaURL:    ollamaURL,
-		OllamaModel:  ollamaModel,
+	mailClient := mailer.New(mailer.Config{
+		Host:     os.Getenv("SMTP_HOST"),
+		Port:     env("SMTP_PORT", "587"),
+		Username: os.Getenv("SMTP_USER"),
+		Password: os.Getenv("SMTP_PASS"),
+		From:     os.Getenv("SMTP_FROM"),
 	})
-	defects := service.NewWithDeps(repo, uploadsDir, analyzer)
-	pages, err := handler.New(defects, "templates")
+	secure := strings.HasPrefix(origin, "https://")
+	pages, err := handler.NewWithSecure(defects, "templates", secure)
 	if err != nil {
 		return fmt.Errorf("load templates: %w", err)
 	}
+	pages.SetAuthService(authSvc)
+	pages.SetMailer(mailClient)
 	mux := http.NewServeMux()
-	mux.HandleFunc("GET /{$}", pages.Home)
+	mux.HandleFunc("GET /{$}", pages.Landing)
+	mux.HandleFunc("GET /overview", pages.Overview)
 	mux.HandleFunc("GET /defects", pages.Defects)
 	mux.HandleFunc("POST /defects", pages.CreateDefect)
-	handler.NewAPI(defects).RegisterRoutes(mux)
+	mux.HandleFunc("GET /floor-plans", pages.FloorPlans)
+	mux.HandleFunc("GET /team", pages.Team)
+	mux.HandleFunc("GET /reports/print", pages.Report)
+	mux.HandleFunc("GET /login", pages.Login)
+	mux.HandleFunc("GET /setup", pages.Setup)
+	mux.HandleFunc("GET /forgot-password", pages.ForgotPassword)
+	mux.HandleFunc("GET /reset-password", pages.ResetPassword)
+	mux.HandleFunc("GET /invite", pages.AcceptInvite)
+	api := handler.NewAPI(defects, authSvc, secure)
+	api.SetMailer(mailClient, origin)
+	api.RegisterRoutes(mux)
 	// Explicit assets avoid directory listings and unintended file exposure.
 	mux.HandleFunc("GET /static/css/style.css", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "static/css/style.css")
 	})
-	mux.HandleFunc("GET /static/js/theme.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/theme.js")
-	})
 	mux.HandleFunc("GET /static/js/app.js", func(w http.ResponseWriter, r *http.Request) {
 		http.ServeFile(w, r, "static/js/app.js")
 	})
+	mux.HandleFunc("GET /static/js/floor_plans.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/floor_plans.js")
+	})
+	mux.HandleFunc("GET /static/js/auth.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/auth.js")
+	})
+	mux.HandleFunc("GET /static/js/team.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/team.js")
+	})
+	mux.HandleFunc("GET /static/js/report.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/report.js")
+	})
+	mux.HandleFunc("GET /static/js/landing.js", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/js/landing.js")
+	})
+	mux.HandleFunc("GET /static/img/logo.svg", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/img/logo.svg")
+	})
+	mux.HandleFunc("GET /static/video/hero.mp4", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/video/hero.mp4")
+	})
+	mux.HandleFunc("GET /static/img/hero-poster.avif", func(w http.ResponseWriter, r *http.Request) {
+		http.ServeFile(w, r, "static/img/hero-poster.avif")
+	})
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		http.ServeFile(w, r, "static/manifest.json")
+	})
+	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Service-Worker-Allowed", "/")
+		http.ServeFile(w, r, "static/sw.js")
+	})
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           middleware.Security(mux, origin, username, password),
+		Handler:           middleware.Security(middleware.RequireAuth(mux, authSvc, secure), origin),
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
-		WriteTimeout:      135 * time.Second,
+		WriteTimeout:      60 * time.Second,
 		IdleTimeout:       60 * time.Second,
 		MaxHeaderBytes:    16 * 1024,
 	}
@@ -105,7 +148,7 @@ func run() error {
 			server.Close()
 		}
 	}()
-	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "authentication", password != "", "ai_vision", os.Getenv("GEMINI_API_KEY") != "" || effectiveOllamaModel != "", "ollama_model", effectiveOllamaModel)
+	slog.Info("server started", "address", listener.Addr().String(), "origin", origin, "bootstrap_env", password != "")
 	err = server.Serve(listener)
 	stop()
 	<-finished
@@ -173,11 +216,11 @@ func validateConfig(addr, origin, password string) error {
 	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Path != "" || u.RawQuery != "" || u.Fragment != "" || strings.HasSuffix(origin, "/") {
 		return errors.New("SITE_ORIGIN must be an http(s) origin without credentials, path, or trailing slash")
 	}
-	if password != "" && len(password) < 16 {
-		return errors.New("APP_PASSWORD must contain at least 16 characters")
+	if password != "" && len(password) < 8 {
+		return errors.New("APP_PASSWORD must contain at least 8 characters")
 	}
-	if (!loopback || u.Scheme == "https") && (password == "" || u.Scheme != "https") {
-		return errors.New("remote access requires APP_PASSWORD and an https SITE_ORIGIN behind a TLS reverse proxy")
+	if !loopback && u.Scheme != "https" {
+		return errors.New("remote access requires an https SITE_ORIGIN behind a TLS reverse proxy")
 	}
 	if u.Scheme == "http" && u.Host != addr {
 		return errors.New("HTTP development SITE_ORIGIN must match ADDR")
