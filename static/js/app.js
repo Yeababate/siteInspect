@@ -1,93 +1,14 @@
 (() => {
   'use strict';
 
-  const STATUSES = ['Open', 'In progress', 'Resolved'];
+  const STATUSES = ['Open', 'In progress', 'Ready for review', 'Resolved'];
   const MAX_PHOTO_BYTES = 20 * 1024 * 1024;
   const ALLOWED_PHOTO_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp']);
-  const THEME_STORAGE_KEY = 'siteinspect-theme';
-  const VIEW_STORAGE_KEY = 'siteinspect-view';
   const TOAST_DURATION_MS = 3500;
   const MAX_TOASTS = 4;
 
   // ---------------------------------------------------------------------------
-  // 1. Light / Dark Theme Toggle (runs on both Overview and Defect Register)
-  // ---------------------------------------------------------------------------
-  const themeToggle = document.getElementById('theme-toggle');
-
-  function getSavedTheme() {
-    try {
-      const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      if (saved === 'dark' || saved === 'light') {
-        return saved;
-      }
-    } catch (_) {
-      // Storage may be unavailable in restricted contexts.
-    }
-    if (window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches) {
-      return 'dark';
-    }
-    return 'light';
-  }
-
-  function saveTheme(theme) {
-    try {
-      window.localStorage.setItem(THEME_STORAGE_KEY, theme);
-    } catch (_) {
-      // Non-fatal if storage is blocked.
-    }
-  }
-
-  function updateThemeToggleLabel(theme) {
-    if (!themeToggle) return;
-    const isDark = theme === 'dark';
-    const nextLabel = isDark ? 'Light' : 'Dark';
-    themeToggle.setAttribute('aria-pressed', isDark ? 'true' : 'false');
-    themeToggle.setAttribute('aria-label', isDark ? 'Switch to light mode' : 'Switch to dark mode');
-
-    const labelSpan = themeToggle.querySelector('.theme-toggle-label, span:not([aria-hidden="true"])');
-    if (labelSpan) {
-      labelSpan.textContent = nextLabel;
-      return;
-    }
-
-    const hasSvg = Boolean(themeToggle.querySelector('svg'));
-    if (!hasSvg) {
-      themeToggle.textContent = nextLabel;
-      return;
-    }
-
-    for (let i = themeToggle.childNodes.length - 1; i >= 0; i--) {
-      const node = themeToggle.childNodes[i];
-      if (node.nodeType === Node.TEXT_NODE && node.textContent.trim().length > 0) {
-        node.textContent = ' ' + nextLabel;
-        return;
-      }
-    }
-    const span = document.createElement('span');
-    span.className = 'theme-toggle-label';
-    span.textContent = nextLabel;
-    themeToggle.appendChild(span);
-  }
-
-  function applyTheme(theme) {
-    const normalized = theme === 'dark' ? 'dark' : 'light';
-    document.documentElement.dataset.theme = normalized;
-    updateThemeToggleLabel(normalized);
-  }
-
-  applyTheme(getSavedTheme());
-
-  if (themeToggle) {
-    themeToggle.addEventListener('click', () => {
-      const current = document.documentElement.dataset.theme === 'dark' ? 'dark' : 'light';
-      const next = current === 'dark' ? 'light' : 'dark';
-      saveTheme(next);
-      applyTheme(next);
-    });
-  }
-
-  // ---------------------------------------------------------------------------
-  // 2. Overview Completion Progress (index.html)
+  // 1. Overview Completion Progress (index.html)
   // ---------------------------------------------------------------------------
   const overviewProgress = document.getElementById('overview-progress');
   const overviewCompletionLabel = document.getElementById('overview-completion-label');
@@ -142,39 +63,46 @@
   const csrfMeta = document.querySelector('meta[name="csrf-token"]');
   const csrfToken = csrfMeta ? csrfMeta.getAttribute('content') || '' : '';
 
+  const userRole = ((document.body && document.body.dataset.userRole) || 'inspector').toLowerCase();
+  const userDisplayName = (document.body && document.body.dataset.userName) || '';
+  const userUsername = (document.body && document.body.dataset.userUsername) || '';
+  const isInspector = userRole === 'admin' || userRole === 'inspector';
+  const isContractor = userRole === 'contractor';
+  const isViewer = userRole === 'viewer';
+
+  const registerMain = document.querySelector('main.register');
+  const registerHeading = document.getElementById('register-heading');
+  const registerContent = document.getElementById('register-content');
   const reportPanel = document.getElementById('report-panel');
   const toggleReportBtn = document.getElementById('toggle-report');
+  const reportBackBtn = document.getElementById('report-back');
+  const reportCancelBtn = document.getElementById('report-cancel');
   const reportForm =
     document.getElementById('report-form') || document.getElementById('defect-form');
   const reportSubmit = document.getElementById('report-submit');
   const reportPhotoDropzone = document.getElementById('report-photo-dropzone');
   const reportPhotoInput = document.getElementById('report-photo-input');
+  const reportCameraInput = document.getElementById('report-camera-input');
   const reportPhotoPreviews = document.getElementById('report-photo-previews');
   const formError = document.getElementById('form-error');
   const statusBanner =
     document.getElementById('status-banner') || document.getElementById('feedback-banner');
 
   const statusTabs = Array.from(document.querySelectorAll('.status-tab[data-status-filter]'));
-  const viewTableBtn = document.getElementById('view-table');
-  const viewBoardBtn = document.getElementById('view-board');
   const tableView = document.getElementById('table-view');
-  const boardView = document.getElementById('board-view');
-  const boardColOpen = document.getElementById('board-col-open');
-  const boardColProgress = document.getElementById('board-col-progress');
-  const boardColResolved = document.getElementById('board-col-resolved');
-  const boardCountOpen = document.getElementById('board-count-open');
-  const boardCountProgress = document.getElementById('board-count-progress');
-  const boardCountResolved = document.getElementById('board-count-resolved');
 
   const filterForm = document.getElementById('filter-form');
   const filterQ = document.getElementById('filter-q');
   const filterStatus = document.getElementById('filter-status');
   const filterPriority = document.getElementById('filter-priority');
   const filterCategory = document.getElementById('filter-category');
+  const filterLocation = document.getElementById('filter-location');
   const filterOverdue = document.getElementById('filter-overdue');
+  const filterAssignedMe = document.getElementById('filter-assigned-me');
   const filterClear = document.getElementById('filter-clear');
-  const exportCsvLink = document.getElementById('export-csv');
+  const exportPdfLink = document.getElementById('export-pdf');
   const registerNote = document.getElementById('register-note');
+  const reportAssignee = document.getElementById('assignee');
 
   const summaryTotal =
     document.querySelector('[data-summary-total]') || document.getElementById('stat-total');
@@ -183,6 +111,9 @@
   const summaryInProgress =
     document.querySelector('[data-summary-in-progress]') ||
     document.getElementById('stat-in-progress');
+  const summaryReadyForReview =
+    document.querySelector('[data-summary-ready-for-review]') ||
+    document.getElementById('stat-ready-for-review');
   const summaryResolved =
     document.querySelector('[data-summary-resolved]') || document.getElementById('stat-resolved');
   const summaryHighOpen =
@@ -209,6 +140,15 @@
   const editCancel = document.getElementById('edit-cancel');
   const editClose = document.getElementById('edit-close');
 
+  const modalRoleActions = document.getElementById('modal-role-actions');
+  const roleActionStatus = document.getElementById('role-action-status');
+  const roleActionHint = document.getElementById('role-action-hint');
+  const roleActionNote = document.getElementById('role-action-note');
+  const actionStartWork = document.getElementById('action-start-work');
+  const actionSubmitReview = document.getElementById('action-submit-review');
+  const actionVerifyResolve = document.getElementById('action-verify-resolve');
+  const actionReopenReject = document.getElementById('action-reopen-reject');
+
   const photosCount = document.getElementById('photos-count');
   const photosError = document.getElementById('photos-error');
   const photoUploadForm =
@@ -216,6 +156,8 @@
   const photoDropzone = document.getElementById('photo-dropzone');
   const photoSelectedName = document.getElementById('photo-selected-name');
   const photoInput = document.getElementById('photo-input');
+  const editCameraLabel = document.getElementById('edit-camera-label');
+  const editCameraInput = document.getElementById('edit-camera-input');
   const photoUploadBtn = document.getElementById('photo-upload-btn');
   const photosGallery =
     document.getElementById('photos-gallery') || document.getElementById('photo-list');
@@ -233,25 +175,16 @@
   const noteBody = document.getElementById('note-body');
   const noteSubmit = document.getElementById('note-submit');
 
-  const aiEngineBadge = document.getElementById('ai-engine-badge');
-  const aiError = document.getElementById('ai-error');
-  const aiPhotoSelect = document.getElementById('ai-photo-select');
-  const aiAnalyzeBtn = document.getElementById('ai-analyze-btn');
-  const aiEmpty = document.getElementById('ai-empty');
-  const aiResults = document.getElementById('ai-results');
-  const aiCrackBadge = document.getElementById('ai-crack-badge');
-  const aiSeverityBadge = document.getElementById('ai-severity-badge');
-  const aiPattern = document.getElementById('ai-pattern');
-  const aiCoverage = document.getElementById('ai-coverage');
-  const aiConfidenceBar = document.getElementById('ai-confidence-bar');
-  const aiConfidenceLabel = document.getElementById('ai-confidence-label');
-  const aiSafetyAlert = document.getElementById('ai-safety-alert');
-  const aiSummary = document.getElementById('ai-summary');
-  const aiSuggestedCategory = document.getElementById('ai-suggested-category');
-  const aiSuggestedPriority = document.getElementById('ai-suggested-priority');
-  const aiApplyBtn = document.getElementById('ai-apply-btn');
-  const aiRecommendations = document.getElementById('ai-recommendations');
-  const aiSaveNoteBtn = document.getElementById('ai-save-note-btn');
+  const pinCardError = document.getElementById('pin-card-error');
+  const pinCardUnpinned = document.getElementById('pin-card-unpinned');
+  const pinOnPlanLink = document.getElementById('pin-on-plan-link');
+  const pinCardPinned = document.getElementById('pin-card-pinned');
+  const pinMiniPreviewImg = document.getElementById('pin-mini-preview-img');
+  const pinMiniDot = document.getElementById('pin-mini-dot');
+  const pinCardPlanName = document.getElementById('pin-card-plan-name');
+  const pinCardPlanLevel = document.getElementById('pin-card-plan-level');
+  const viewOnPlanLink = document.getElementById('view-on-plan-link');
+  const unpinDefectBtn = document.getElementById('unpin-defect-btn');
 
   const deleteDialog = document.getElementById('delete-dialog');
   const deleteTarget = document.getElementById('delete-target');
@@ -261,10 +194,13 @@
   const deleteClose = document.getElementById('delete-close');
 
   const defectsById = new Map();
+  const floorPlansById = new Map();
+  let teamUsers = [];
+  let allLoadedDefects = [];
+  let assignedToMeOnly = false;
+  let floorPlansLoaded = false;
   let reportPhotoQueue = [];
   let reportPhotoSeq = 0;
-  let currentPhotos = [];
-  let currentAnalysis = null;
   let bannerTimer = null;
   let searchTimer = null;
   let activeController = null;
@@ -343,18 +279,38 @@
   }
 
   // ---------------------------------------------------------------------------
-  // 3. Collapsible Report Panel
+  // 3. Focused Report Panel
   // ---------------------------------------------------------------------------
   function setReportPanelOpen(isOpen, shouldFocus) {
     if (!reportPanel) return;
     reportPanel.classList.toggle('is-collapsed', !isOpen);
+    if (registerMain) {
+      registerMain.classList.toggle('is-reporting', isOpen);
+    }
+    if (registerHeading) {
+      registerHeading.hidden = isOpen;
+    }
+    if (registerContent) {
+      registerContent.hidden = isOpen;
+    }
     if (toggleReportBtn) {
       toggleReportBtn.setAttribute('aria-expanded', isOpen ? 'true' : 'false');
     }
-    if (isOpen && shouldFocus) {
-      const titleInput = document.getElementById('title');
-      if (titleInput) {
-        titleInput.focus();
+    if (
+      !isOpen &&
+      window.location.hash === '#report-heading' &&
+      window.history &&
+      typeof window.history.replaceState === 'function'
+    ) {
+      window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    }
+    if (isOpen) {
+      window.scrollTo({ top: 0 });
+      if (shouldFocus) {
+        const titleInput = document.getElementById('title');
+        if (titleInput) {
+          titleInput.focus();
+        }
       }
     }
   }
@@ -378,6 +334,29 @@
       setReportPanelOpen(willOpen, willOpen);
     });
   }
+
+  if (reportBackBtn) {
+    reportBackBtn.addEventListener('click', () => {
+      setReportPanelOpen(false, false);
+    });
+  }
+
+  if (reportCancelBtn) {
+    reportCancelBtn.addEventListener('click', () => {
+      setReportPanelOpen(false, false);
+    });
+  }
+
+  document.addEventListener('keydown', (e) => {
+    if (e.key !== 'Escape') return;
+    if (!reportPanel || reportPanel.classList.contains('is-collapsed')) return;
+    if (document.querySelector('dialog[open]')) return;
+    e.preventDefault();
+    setReportPanelOpen(false, false);
+    if (toggleReportBtn) {
+      toggleReportBtn.focus();
+    }
+  });
 
   window.addEventListener('hashchange', () => {
     if (window.location.hash === '#report-heading') {
@@ -409,59 +388,9 @@
     });
   }
 
-  // ---------------------------------------------------------------------------
-  // 5. Table <-> Kanban Board View Switcher
-  // ---------------------------------------------------------------------------
-  function getSavedView() {
-    try {
-      const saved = window.localStorage.getItem(VIEW_STORAGE_KEY);
-      if (saved === 'board' || saved === 'table') {
-        return saved;
-      }
-    } catch (_) {
-      // Storage may be unavailable.
-    }
-    return 'table';
+  if (tableView) {
+    tableView.hidden = false;
   }
-
-  function setActiveView(view, persist) {
-    const mode = view === 'board' && boardView ? 'board' : 'table';
-    if (tableView) {
-      tableView.hidden = mode !== 'table';
-    }
-    if (boardView) {
-      boardView.hidden = mode !== 'board';
-    }
-    if (viewTableBtn) {
-      viewTableBtn.classList.toggle('is-active', mode === 'table');
-      viewTableBtn.setAttribute('aria-pressed', mode === 'table' ? 'true' : 'false');
-    }
-    if (viewBoardBtn) {
-      viewBoardBtn.classList.toggle('is-active', mode === 'board');
-      viewBoardBtn.setAttribute('aria-pressed', mode === 'board' ? 'true' : 'false');
-    }
-    if (persist) {
-      try {
-        window.localStorage.setItem(VIEW_STORAGE_KEY, mode);
-      } catch (_) {
-        // Non-fatal if storage is blocked.
-      }
-    }
-  }
-
-  if (viewTableBtn) {
-    viewTableBtn.addEventListener('click', () => {
-      setActiveView('table', true);
-    });
-  }
-
-  if (viewBoardBtn) {
-    viewBoardBtn.addEventListener('click', () => {
-      setActiveView('board', true);
-    });
-  }
-
-  setActiveView(getSavedView(), false);
 
   // ---------------------------------------------------------------------------
   // Summary & Filter Helpers
@@ -471,6 +400,9 @@
     if (summaryTotal) summaryTotal.textContent = String(summary.total ?? 0);
     if (summaryOpen) summaryOpen.textContent = String(summary.open ?? 0);
     if (summaryInProgress) summaryInProgress.textContent = String(summary.in_progress ?? 0);
+    if (summaryReadyForReview) {
+      summaryReadyForReview.textContent = String(summary.ready_for_review ?? 0);
+    }
     if (summaryResolved) summaryResolved.textContent = String(summary.resolved ?? 0);
 
     const highOpen = Number(summary.high_open ?? 0);
@@ -487,13 +419,36 @@
     }
   }
 
+  function matchesCurrentUser(assignee) {
+    const val = (assignee || '').trim().toLowerCase();
+    if (!val) return false;
+    const display = userDisplayName.trim().toLowerCase();
+    const uname = userUsername.trim().toLowerCase();
+    if (display && (val === display || val.includes(display))) return true;
+    if (uname && (val === uname || val.includes(uname))) return true;
+    return false;
+  }
+
+  function getVisibleDefects(list) {
+    const items = Array.isArray(list) ? list : [];
+    if (!assignedToMeOnly) return items;
+    return items.filter((d) => matchesCurrentUser(d && d.assignee));
+  }
+
+  function syncAssignedMeButton() {
+    if (!filterAssignedMe) return;
+    filterAssignedMe.classList.toggle('is-active', assignedToMeOnly);
+    filterAssignedMe.setAttribute('aria-pressed', assignedToMeOnly ? 'true' : 'false');
+  }
+
   function hasActiveFilters() {
     const q = filterQ ? filterQ.value.trim() : '';
     const status = filterStatus ? filterStatus.value : '';
     const priority = filterPriority ? filterPriority.value : '';
     const category = filterCategory ? filterCategory.value : '';
+    const location = filterLocation ? filterLocation.value : '';
     const overdue = filterOverdue ? filterOverdue.checked : false;
-    return Boolean(q || status || priority || category || overdue);
+    return Boolean(q || status || priority || category || location || overdue || assignedToMeOnly);
   }
 
   function buildFilterParams() {
@@ -510,10 +465,133 @@
     if (filterCategory && filterCategory.value) {
       params.set('category', filterCategory.value);
     }
+    if (filterLocation && filterLocation.value) {
+      params.set('location', filterLocation.value);
+    }
     if (filterOverdue && filterOverdue.checked) {
       params.set('overdue', 'true');
     }
+    if (assignedToMeOnly && userDisplayName.trim()) {
+      params.set('assignee', userDisplayName.trim());
+    }
     return params;
+  }
+
+  function syncFilterURLParams() {
+    if (!window.history || typeof window.history.replaceState !== 'function') return;
+    const params = buildFilterParams();
+    if (assignedToMeOnly) {
+      params.set('assigned_to_me', 'true');
+    }
+    const qs = params.toString();
+    const hash = window.location.hash || '';
+    const nextUrl = window.location.pathname + (qs ? '?' + qs : '') + hash;
+    const currentUrl = window.location.pathname + window.location.search + hash;
+    if (nextUrl !== currentUrl) {
+      window.history.replaceState(null, '', nextUrl);
+    }
+  }
+
+  function applyInitialFilterURLParams() {
+    const params = new URLSearchParams(window.location.search);
+    if (filterQ && params.has('q')) {
+      filterQ.value = params.get('q') || '';
+    }
+    if (filterStatus && params.has('status')) {
+      filterStatus.value = params.get('status') || '';
+    }
+    if (filterPriority && params.has('priority')) {
+      filterPriority.value = params.get('priority') || '';
+    }
+    if (filterCategory && params.has('category')) {
+      filterCategory.value = params.get('category') || '';
+    }
+    if (filterLocation && params.has('location')) {
+      const initialLocation = (params.get('location') || '').trim();
+      if (initialLocation) {
+        const opt = document.createElement('option');
+        opt.value = initialLocation;
+        opt.textContent = initialLocation;
+        filterLocation.appendChild(opt);
+        filterLocation.value = initialLocation;
+      }
+    }
+    if (filterOverdue && params.has('overdue')) {
+      filterOverdue.checked = params.get('overdue') === 'true';
+    }
+    if (params.get('assigned_to_me') === 'true') {
+      assignedToMeOnly = true;
+      syncAssignedMeButton();
+    } else if (params.has('assignee') && matchesCurrentUser(params.get('assignee'))) {
+      assignedToMeOnly = true;
+      syncAssignedMeButton();
+    }
+  }
+
+  function populateLocationOptions(locations, defects) {
+    if (!filterLocation) return;
+    const selected = filterLocation.value || '';
+    const seen = new Set();
+    let list = [];
+
+    if (Array.isArray(locations)) {
+      for (const raw of locations) {
+        if (typeof raw !== 'string') continue;
+        const loc = raw.trim();
+        if (loc && !seen.has(loc)) {
+          seen.add(loc);
+          list.push(loc);
+        }
+      }
+    } else if (Array.isArray(defects)) {
+      for (const defect of defects) {
+        if (!defect || typeof defect.location !== 'string') continue;
+        const loc = defect.location.trim();
+        if (loc && !seen.has(loc)) {
+          seen.add(loc);
+          list.push(loc);
+        }
+      }
+      list.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
+    }
+
+    if (selected && !seen.has(selected)) {
+      list.push(selected);
+    }
+
+    const fragment = document.createDocumentFragment();
+    const allOpt = document.createElement('option');
+    allOpt.value = '';
+    allOpt.textContent = 'All locations';
+    fragment.appendChild(allOpt);
+
+    for (const loc of list) {
+      const opt = document.createElement('option');
+      opt.value = loc;
+      opt.textContent = loc;
+      fragment.appendChild(opt);
+    }
+
+    filterLocation.replaceChildren(fragment);
+    filterLocation.value = selected;
+  }
+
+  function applyLocationFilter(location) {
+    if (!filterLocation) return;
+    const target = typeof location === 'string' ? location.trim() : '';
+    if (!target) return;
+    const nextValue = filterLocation.value === target ? '' : target;
+    if (nextValue) {
+      const hasOption = Array.from(filterLocation.options).some((opt) => opt.value === nextValue);
+      if (!hasOption) {
+        const opt = document.createElement('option');
+        opt.value = nextValue;
+        opt.textContent = nextValue;
+        filterLocation.appendChild(opt);
+      }
+    }
+    filterLocation.value = nextValue;
+    loadDefects();
   }
 
   function buildFilterURL() {
@@ -522,9 +600,73 @@
   }
 
   function updateExportLink() {
-    if (!exportCsvLink) return;
     const qs = buildFilterParams().toString();
-    exportCsvLink.href = qs ? '/api/defects/export.csv?' + qs : '/api/defects/export.csv';
+    if (exportPdfLink) {
+      exportPdfLink.href = qs ? '/api/defects/export.pdf?' + qs : '/api/defects/export.pdf';
+    }
+  }
+
+  function formatTeamUserLabel(user) {
+    const name = (user && user.display_name ? String(user.display_name) : '').trim();
+    if (!name) return '';
+    const trade = (user && user.trade ? String(user.trade) : '').trim();
+    const rawRole = (user && user.role ? String(user.role) : '').trim();
+    const roleLabel = rawRole ? rawRole.charAt(0).toUpperCase() + rawRole.slice(1) : '';
+    const hint = trade ? (roleLabel ? trade + ' · ' + roleLabel : trade) : roleLabel;
+    return hint ? name + ' (' + hint + ')' : name;
+  }
+
+  function populateAssigneeSelect(selectEl, users, desiredValue) {
+    if (!selectEl || selectEl.tagName !== 'SELECT') return;
+    const current = desiredValue !== undefined ? String(desiredValue || '') : String(selectEl.value || '');
+    const seen = new Set();
+    const fragment = document.createDocumentFragment();
+
+    const unassignedOpt = document.createElement('option');
+    unassignedOpt.value = '';
+    unassignedOpt.textContent = 'Unassigned';
+    fragment.appendChild(unassignedOpt);
+
+    for (const user of Array.isArray(users) ? users : []) {
+      if (!user || user.active === false) continue;
+      const val = (user.display_name || '').trim();
+      if (!val || seen.has(val)) continue;
+      seen.add(val);
+      const opt = document.createElement('option');
+      opt.value = val;
+      opt.textContent = formatTeamUserLabel(user);
+      fragment.appendChild(opt);
+    }
+
+    if (current && !seen.has(current)) {
+      const legacyOpt = document.createElement('option');
+      legacyOpt.value = current;
+      legacyOpt.textContent = current;
+      fragment.appendChild(legacyOpt);
+    }
+
+    selectEl.replaceChildren(fragment);
+    selectEl.value = current;
+  }
+
+  async function loadTeamUsers() {
+    try {
+      const data = await apiFetch('/api/users');
+      teamUsers = (data && Array.isArray(data.users) ? data.users : []).filter(
+        (u) => u && u.active !== false && u.display_name
+      );
+      if (reportAssignee) {
+        const initialVal = reportAssignee.value || reportAssignee.dataset.initialValue || '';
+        populateAssigneeSelect(reportAssignee, teamUsers, initialVal);
+      }
+      if (editAssignee) {
+        const activeDefect = editingId !== null ? defectsById.get(editingId) : null;
+        const currentVal = activeDefect ? activeDefect.assignee || '' : editAssignee.value || '';
+        populateAssigneeSelect(editAssignee, teamUsers, currentVal);
+      }
+    } catch (_) {
+      // Non-fatal: assignee selects keep Unassigned and any existing values.
+    }
   }
 
   function updateRegisterNote(count) {
@@ -604,7 +746,7 @@
     td.className = 'empty-cell';
     td.textContent = filtered
       ? 'No defects match your current filters.'
-      : 'No defects yet. Report your first observation above.';
+      : (isInspector ? 'No defects yet. Select Report defect to add your first observation.' : 'No defects recorded yet.');
     tr.appendChild(td);
     return tr;
   }
@@ -647,6 +789,14 @@
       });
       obsTd.appendChild(photoPill);
     }
+    if (Number(defect.floor_plan_id) > 0) {
+      const pinPill = document.createElement('a');
+      pinPill.className = 'pin-pill';
+      pinPill.href = '/floor-plans?plan=' + defect.floor_plan_id + '&defect=' + defect.id;
+      pinPill.textContent = 'Pinned';
+      pinPill.setAttribute('aria-label', 'View defect ' + formatRef(defect.id) + ' on floor plan');
+      obsTd.appendChild(pinPill);
+    }
     tr.appendChild(obsTd);
 
     const catTd = document.createElement('td');
@@ -660,7 +810,27 @@
 
     const locTd = document.createElement('td');
     locTd.className = 'cell-location';
-    locTd.textContent = defect.location;
+    if (defect.location) {
+      const locBtn = document.createElement('button');
+      locBtn.type = 'button';
+      const isLocActive = Boolean(filterLocation && filterLocation.value === defect.location);
+      locBtn.className = isLocActive ? 'location-filter-btn is-active' : 'location-filter-btn';
+      locBtn.textContent = defect.location;
+      locBtn.title = isLocActive
+        ? 'Clear location filter (' + defect.location + ')'
+        : 'Filter by ' + defect.location;
+      locBtn.setAttribute(
+        'aria-label',
+        isLocActive
+          ? 'Clear location filter for ' + defect.location
+          : 'Filter defects by location ' + defect.location
+      );
+      locBtn.setAttribute('aria-pressed', isLocActive ? 'true' : 'false');
+      locBtn.addEventListener('click', () => {
+        applyLocationFilter(defect.location);
+      });
+      locTd.appendChild(locBtn);
+    }
     tr.appendChild(locTd);
 
     const assigneeTd = document.createElement('td');
@@ -705,23 +875,31 @@
     tr.appendChild(prioTd);
 
     const statusTd = document.createElement('td');
-    const statusSelect = document.createElement('select');
-    statusSelect.className = 'status-select';
-    statusSelect.dataset.status = defect.status;
-    statusSelect.setAttribute('aria-label', 'Status for defect ' + formatRef(defect.id));
-    for (const s of STATUSES) {
-      const opt = document.createElement('option');
-      opt.value = s;
-      opt.textContent = s;
-      if (s === defect.status) {
-        opt.selected = true;
+    if (isInspector) {
+      const statusSelect = document.createElement('select');
+      statusSelect.className = 'status-select';
+      statusSelect.dataset.status = defect.status;
+      statusSelect.setAttribute('aria-label', 'Status for defect ' + formatRef(defect.id));
+      for (const s of STATUSES) {
+        const opt = document.createElement('option');
+        opt.value = s;
+        opt.textContent = s;
+        if (s === defect.status) {
+          opt.selected = true;
+        }
+        statusSelect.appendChild(opt);
       }
-      statusSelect.appendChild(opt);
+      statusSelect.addEventListener('change', () => {
+        handleStatusChange(defect.id, statusSelect);
+      });
+      statusTd.appendChild(statusSelect);
+    } else {
+      const statusBadge = document.createElement('span');
+      statusBadge.className = 'status-badge';
+      statusBadge.dataset.status = defect.status || 'Open';
+      statusBadge.textContent = defect.status || 'Open';
+      statusTd.appendChild(statusBadge);
     }
-    statusSelect.addEventListener('change', () => {
-      handleStatusChange(defect.id, statusSelect);
-    });
-    statusTd.appendChild(statusSelect);
     tr.appendChild(statusTd);
 
     const actionsTd = document.createElement('td');
@@ -732,222 +910,50 @@
     const editBtn = document.createElement('button');
     editBtn.type = 'button';
     editBtn.className = 'action-btn action-edit';
-    editBtn.textContent = 'Details / Edit';
-    editBtn.setAttribute('aria-label', 'Details and edit defect ' + formatRef(defect.id));
+    editBtn.textContent = isInspector
+      ? 'Details / Edit'
+      : isContractor
+        ? 'Details / Fix'
+        : 'View details';
+    editBtn.setAttribute('aria-label', 'Open details for defect ' + formatRef(defect.id));
     editBtn.addEventListener('click', () => {
       openEditDialog(defect.id);
     });
-
-    const deleteBtn = document.createElement('button');
-    deleteBtn.type = 'button';
-    deleteBtn.className = 'action-btn action-delete';
-    deleteBtn.textContent = 'Delete';
-    deleteBtn.setAttribute('aria-label', 'Delete defect ' + formatRef(defect.id));
-    deleteBtn.addEventListener('click', () => {
-      openDeleteDialog(defect.id);
-    });
-
     actionGroup.appendChild(editBtn);
-    actionGroup.appendChild(deleteBtn);
+
+    if (isInspector) {
+      const deleteBtn = document.createElement('button');
+      deleteBtn.type = 'button';
+      deleteBtn.className = 'action-btn action-delete';
+      deleteBtn.textContent = 'Delete';
+      deleteBtn.setAttribute('aria-label', 'Delete defect ' + formatRef(defect.id));
+      deleteBtn.addEventListener('click', () => {
+        openDeleteDialog(defect.id);
+      });
+      actionGroup.appendChild(deleteBtn);
+    }
+
     actionsTd.appendChild(actionGroup);
     tr.appendChild(actionsTd);
 
     return tr;
   }
 
-  function createKanbanCard(defect) {
-    const card = document.createElement('article');
-    card.className = 'kanban-card';
-    card.dataset.defectId = String(defect.id);
-    card.dataset.priority = defect.priority || 'Medium';
-
-    const top = document.createElement('div');
-    top.className = 'kanban-card-top';
-
-    const refSpan = document.createElement('span');
-    refSpan.className = 'reference';
-    refSpan.textContent = formatRef(defect.id);
-    top.appendChild(refSpan);
-
-    const prioBadge = document.createElement('span');
-    prioBadge.className = 'badge';
-    prioBadge.dataset.priority = defect.priority || 'Medium';
-    prioBadge.textContent = defect.priority || 'Medium';
-    top.appendChild(prioBadge);
-    card.appendChild(top);
-
-    const titleEl = document.createElement('h3');
-    titleEl.className = 'kanban-card-title';
-    titleEl.textContent = defect.title;
-    card.appendChild(titleEl);
-
-    const meta = document.createElement('div');
-    meta.className = 'kanban-card-meta';
-
-    if (defect.location) {
-      const locSpan = document.createElement('span');
-      locSpan.className = 'kanban-meta-location';
-      locSpan.textContent = defect.location;
-      meta.appendChild(locSpan);
-    }
-
-    const category = defect.category || 'General';
-    const catBadge = document.createElement('span');
-    catBadge.className = 'category-tag category-badge';
-    catBadge.dataset.category = category;
-    catBadge.textContent = category;
-    meta.appendChild(catBadge);
-
-    if (defect.assignee) {
-      const assigneeSpan = document.createElement('span');
-      assigneeSpan.className = 'kanban-meta-assignee';
-      assigneeSpan.textContent = defect.assignee;
-      meta.appendChild(assigneeSpan);
-    }
-
-    if (defect.due_date) {
-      const dueSpan = document.createElement('span');
-      dueSpan.className = 'due-date';
-      dueSpan.textContent = 'Due ' + defect.due_date;
-      meta.appendChild(dueSpan);
-    }
-
-    if (defect.overdue) {
-      const overdueBadge = document.createElement('span');
-      overdueBadge.className = 'overdue-pill overdue-badge';
-      overdueBadge.textContent = 'Overdue';
-      meta.appendChild(overdueBadge);
-    }
-
-    const photoCount = Number(defect.photo_count || 0);
-    if (photoCount > 0) {
-      const photoPill = document.createElement('button');
-      photoPill.type = 'button';
-      photoPill.className = 'photo-pill photo-pill-btn';
-      photoPill.dataset.photoCount = String(photoCount);
-      photoPill.textContent = photoCountLabel(photoCount);
-      photoPill.setAttribute(
-        'aria-label',
-        'View ' + photoCountLabel(photoCount) + ' for defect ' + formatRef(defect.id)
-      );
-      photoPill.addEventListener('click', () => {
-        openEditDialog(defect.id, { focusPhotos: true });
-      });
-      meta.appendChild(photoPill);
-    }
-
-    card.appendChild(meta);
-
-    const actions = document.createElement('div');
-    actions.className = 'kanban-card-actions';
-
-    const detailsBtn = document.createElement('button');
-    detailsBtn.type = 'button';
-    detailsBtn.className = 'action-btn action-edit';
-    detailsBtn.textContent = 'Details';
-    detailsBtn.setAttribute('aria-label', 'Open details for defect ' + formatRef(defect.id));
-    detailsBtn.addEventListener('click', () => {
-      openEditDialog(defect.id);
-    });
-    actions.appendChild(detailsBtn);
-
-    const quickMoves = [];
-    if (defect.status === 'Open') {
-      quickMoves.push({ label: '→ In progress', nextStatus: 'In progress' });
-      quickMoves.push({ label: '→ Resolved', nextStatus: 'Resolved' });
-    } else if (defect.status === 'In progress') {
-      quickMoves.push({ label: '→ Resolved', nextStatus: 'Resolved' });
-      quickMoves.push({ label: '↺ Reopen', nextStatus: 'Open' });
-    } else if (defect.status === 'Resolved') {
-      quickMoves.push({ label: '↺ Reopen', nextStatus: 'Open' });
-    }
-
-    for (const move of quickMoves) {
-      const moveBtn = document.createElement('button');
-      moveBtn.type = 'button';
-      moveBtn.className = 'action-btn action-move';
-      moveBtn.textContent = move.label;
-      moveBtn.setAttribute(
-        'aria-label',
-        'Move defect ' + formatRef(defect.id) + ' to ' + move.nextStatus
-      );
-      moveBtn.addEventListener('click', () => {
-        handleQuickStatusMove(defect.id, move.nextStatus, moveBtn);
-      });
-      actions.appendChild(moveBtn);
-    }
-
-    card.appendChild(actions);
-    return card;
-  }
-
-  function renderBoardColumn(colEl, items, emptyMessage) {
-    if (!colEl) return;
-    const fragment = document.createDocumentFragment();
-    if (items.length === 0) {
-      const empty = document.createElement('p');
-      empty.className = 'kanban-empty';
-      empty.textContent = emptyMessage;
-      fragment.appendChild(empty);
-    } else {
-      for (const defect of items) {
-        fragment.appendChild(createKanbanCard(defect));
-      }
-    }
-    colEl.replaceChildren(fragment);
-  }
-
-  function renderBoard(defects) {
-    if (!boardColOpen && !boardColProgress && !boardColResolved) return;
-    const list = Array.isArray(defects) ? defects : [];
-    const openItems = [];
-    const progressItems = [];
-    const resolvedItems = [];
-
-    for (const defect of list) {
-      if (defect.status === 'In progress') {
-        progressItems.push(defect);
-      } else if (defect.status === 'Resolved') {
-        resolvedItems.push(defect);
-      } else {
-        openItems.push(defect);
-      }
-    }
-
-    if (boardCountOpen) boardCountOpen.textContent = String(openItems.length);
-    if (boardCountProgress) boardCountProgress.textContent = String(progressItems.length);
-    if (boardCountResolved) boardCountResolved.textContent = String(resolvedItems.length);
-
-    const filtered = hasActiveFilters();
-    renderBoardColumn(
-      boardColOpen,
-      openItems,
-      filtered ? 'No matching open defects.' : 'No open defects.'
-    );
-    renderBoardColumn(
-      boardColProgress,
-      progressItems,
-      filtered ? 'No matching in-progress defects.' : 'Nothing in progress.'
-    );
-    renderBoardColumn(
-      boardColResolved,
-      resolvedItems,
-      filtered ? 'No matching resolved defects.' : 'No resolved defects.'
-    );
-  }
-
   function replaceDefectRow(defect) {
     defectsById.set(defect.id, defect);
+    const idx = allLoadedDefects.findIndex((d) => Number(d.id) === Number(defect.id));
+    if (idx >= 0) {
+      allLoadedDefects[idx] = defect;
+    }
     const existing = tbody.querySelector('tr[data-defect-id="' + defect.id + '"]');
     if (existing) {
       existing.replaceWith(createDefectRow(defect));
     }
-    renderBoard(Array.from(defectsById.values()));
   }
 
   function renderTable(defects) {
     defectsById.clear();
-    const list = Array.isArray(defects) ? defects : [];
+    const list = getVisibleDefects(defects);
     const fragment = document.createDocumentFragment();
     if (list.length === 0) {
       fragment.appendChild(createEmptyRow(hasActiveFilters()));
@@ -957,8 +963,12 @@
         fragment.appendChild(createDefectRow(defect));
       }
     }
+    for (const defect of Array.isArray(defects) ? defects : []) {
+      if (!defectsById.has(defect.id)) {
+        defectsById.set(defect.id, defect);
+      }
+    }
     tbody.replaceChildren(fragment);
-    renderBoard(list);
     updateRegisterNote(list.length);
   }
 
@@ -979,6 +989,7 @@
   async function loadDefects() {
     const seq = ++loadSeq;
     updateExportLink();
+    syncFilterURLParams();
     if (activeController) {
       activeController.abort();
     }
@@ -987,7 +998,10 @@
     try {
       const data = await apiFetch(buildFilterURL(), { signal: activeController.signal });
       if (seq !== loadSeq) return;
-      renderTable(data.defects || []);
+      const defects = data.defects || [];
+      allLoadedDefects = defects;
+      populateLocationOptions(data.locations, defects);
+      renderTable(defects);
       renderSummary(data.summary);
       maybeHandleInitialHash();
     } catch (err) {
@@ -1010,14 +1024,15 @@
   }
 
   async function handleStatusChange(id, selectEl) {
+    if (!isInspector) return;
     const current = defectsById.get(id);
     const previousStatus = current ? current.status : selectEl.dataset.status || 'Open';
     const nextStatus = selectEl.value;
     selectEl.disabled = true;
 
     try {
-      const data = await apiFetch('/api/defects/' + id, {
-        method: 'PATCH',
+      const data = await apiFetch('/api/defects/' + id + '/status', {
+        method: 'POST',
         body: { status: nextStatus },
       });
       if (data && data.defect) {
@@ -1025,6 +1040,8 @@
       }
       if (data && data.summary) {
         renderSummary(data.summary);
+      } else {
+        refreshSummary();
       }
       const msg = 'Defect ' + formatRef(id) + ' marked as ' + nextStatus + '.';
       showBanner(msg, 'success');
@@ -1049,10 +1066,11 @@
   }
 
   async function handleQuickStatusMove(id, nextStatus, btn) {
+    if (isViewer) return;
     if (btn) btn.disabled = true;
     try {
-      const data = await apiFetch('/api/defects/' + id, {
-        method: 'PATCH',
+      const data = await apiFetch('/api/defects/' + id + '/status', {
+        method: 'POST',
         body: { status: nextStatus },
       });
       if (data && data.defect) {
@@ -1060,6 +1078,8 @@
       }
       if (data && data.summary) {
         renderSummary(data.summary);
+      } else {
+        refreshSummary();
       }
       const msg = 'Defect ' + formatRef(id) + ' moved to ' + nextStatus + '.';
       showBanner(msg, 'success');
@@ -1185,6 +1205,13 @@
     reportPhotoInput.addEventListener('change', () => {
       addReportPhotos(reportPhotoInput.files);
       reportPhotoInput.value = '';
+    });
+  }
+
+  if (reportCameraInput) {
+    reportCameraInput.addEventListener('change', () => {
+      addReportPhotos(reportCameraInput.files);
+      reportCameraInput.value = '';
     });
   }
 
@@ -1322,17 +1349,18 @@
     meta.appendChild(nameEl);
     meta.appendChild(sizeEl);
 
-    const delBtn = document.createElement('button');
-    delBtn.type = 'button';
-    delBtn.className = 'action-btn action-delete photo-delete-btn photo-delete';
-    delBtn.textContent = 'Delete';
-    delBtn.setAttribute('aria-label', 'Delete photo ' + (photo.filename || ''));
-    delBtn.addEventListener('click', () => {
-      handleDeletePhoto(defectId, photo.id, delBtn);
-    });
-
     caption.appendChild(meta);
-    caption.appendChild(delBtn);
+    if (isInspector) {
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'action-btn action-delete photo-delete-btn photo-delete';
+      delBtn.textContent = 'Delete';
+      delBtn.setAttribute('aria-label', 'Delete photo ' + (photo.filename || ''));
+      delBtn.addEventListener('click', () => {
+        handleDeletePhoto(defectId, photo.id, delBtn);
+      });
+      caption.appendChild(delBtn);
+    }
     card.appendChild(caption);
 
     return card;
@@ -1340,8 +1368,6 @@
 
   function renderPhotos(defectId, photos) {
     const list = Array.isArray(photos) ? photos : [];
-    currentPhotos = list.slice();
-    populateAiPhotoSelect(currentPhotos);
     if (!photosGallery) return;
     if (photosCount) {
       photosCount.textContent = String(list.length);
@@ -1415,8 +1441,6 @@
             const empty = photosGallery.querySelector('.modal-empty');
             if (empty) empty.remove();
             photosGallery.appendChild(createPhotoCard(id, data.photo));
-            currentPhotos.push(data.photo);
-            populateAiPhotoSelect(currentPhotos);
             const total = photosGallery.querySelectorAll('.photo-card').length;
             if (photosCount) photosCount.textContent = String(total);
             syncDefectPhotoCount(id, total);
@@ -1466,8 +1490,6 @@
       if (card) {
         card.remove();
       }
-      currentPhotos = currentPhotos.filter((p) => Number(p.id) !== Number(photoId));
-      populateAiPhotoSelect(currentPhotos);
       const remaining = photosGallery
         ? photosGallery.querySelectorAll('.photo-card').length
         : 0;
@@ -1491,6 +1513,36 @@
   if (photoInput) {
     photoInput.addEventListener('change', () => {
       updateSelectedPhotoName(photoInput.files);
+    });
+  }
+
+  if (editCameraInput) {
+    editCameraInput.addEventListener('change', async () => {
+      const files = Array.from(editCameraInput.files || []);
+      editCameraInput.value = '';
+      if (files.length === 0 || editingId === null) return;
+
+      const fileErr = validatePhotoFile(files[0]);
+      if (fileErr) {
+        showInlineError(photosError, fileErr);
+        showToast(fileErr, 'error');
+        return;
+      }
+
+      editCameraInput.disabled = true;
+      if (editCameraLabel) {
+        editCameraLabel.classList.add('is-busy');
+        editCameraLabel.setAttribute('aria-busy', 'true');
+      }
+      try {
+        await uploadPhotoFiles(files);
+      } finally {
+        editCameraInput.disabled = false;
+        if (editCameraLabel) {
+          editCameraLabel.classList.remove('is-busy');
+          editCameraLabel.removeAttribute('aria-busy');
+        }
+      }
     });
   }
 
@@ -1579,270 +1631,87 @@
   }
 
   // ---------------------------------------------------------------------------
-  // AI Crack Detection & Defect Suggestions
+  // Floor Plan Pin Card (Defect Detail Modal)
   // ---------------------------------------------------------------------------
-  function populateAiPhotoSelect(photos) {
-    if (!aiPhotoSelect) return;
-    const prevValue = aiPhotoSelect.value || '';
-    const list = Array.isArray(photos) ? photos : [];
-    const fragment = document.createDocumentFragment();
+  function isSafeFloorPlanURL(url) {
+    return typeof url === 'string' && url.startsWith('/api/floor-plans/');
+  }
 
-    if (list.length === 0) {
-      const textOpt = document.createElement('option');
-      textOpt.value = '0';
-      textOpt.textContent = 'Text only (no photos)';
-      fragment.appendChild(textOpt);
-      aiPhotoSelect.replaceChildren(fragment);
-      aiPhotoSelect.value = '0';
+  function renderFloorPlanPinCard(defect) {
+    if (!pinCardUnpinned || !pinCardPinned) return;
+    showInlineError(pinCardError, '');
+
+    if (!defect) {
+      pinCardUnpinned.classList.remove('is-hidden');
+      pinCardPinned.classList.add('is-hidden');
       return;
     }
 
-    const hasMulti = list.length >= 2;
-    let hasPrev = false;
-
-    if (hasMulti) {
-      const allOpt = document.createElement('option');
-      allOpt.value = 'all';
-      const count = Math.min(list.length, 4);
-      allOpt.textContent = 'All photos (multi-angle, ' + count + ')';
-      fragment.appendChild(allOpt);
-      if (prevValue === 'all') {
-        hasPrev = true;
+    const planId = Number(defect.floor_plan_id || 0);
+    if (planId <= 0) {
+      pinCardPinned.classList.add('is-hidden');
+      pinCardUnpinned.classList.remove('is-hidden');
+      if (pinOnPlanLink) {
+        pinOnPlanLink.href = '/floor-plans?pinDefect=' + defect.id;
       }
-    }
-
-    for (const photo of list) {
-      const opt = document.createElement('option');
-      const val = String(photo.id);
-      opt.value = val;
-      opt.textContent = photo.filename || 'Photo #' + photo.id;
-      if (val === prevValue) {
-        hasPrev = true;
-      }
-      fragment.appendChild(opt);
-    }
-
-    aiPhotoSelect.replaceChildren(fragment);
-    if (hasPrev && prevValue !== '') {
-      aiPhotoSelect.value = prevValue;
-    } else {
-      aiPhotoSelect.value = hasMulti ? 'all' : String(list[0].id);
-    }
-  }
-
-  function describeAnalysisEngine(rawEngine) {
-    const engine = typeof rawEngine === 'string' ? rawEngine.trim() : '';
-    if (engine === 'ollama' || engine.startsWith('ollama:')) {
-      const colonIdx = engine.indexOf(':');
-      const model = colonIdx >= 0 ? engine.slice(colonIdx + 1).trim() : '';
-      const label = model ? 'Ollama Vision · ' + model : 'Ollama Vision';
-      return {
-        engineKey: 'ollama',
-        kind: 'ollama',
-        badgeText: label,
-        noteLabel: label,
-      };
-    }
-    if (engine === 'gemini-vision' || engine.startsWith('gemini-vision:')) {
-      const colonIdx = engine.indexOf(':');
-      const model = colonIdx >= 0 ? engine.slice(colonIdx + 1).trim() : '';
-      const label = model ? 'Gemini Vision · ' + model : 'Gemini Vision';
-      return {
-        engineKey: 'gemini-vision',
-        kind: 'gemini-vision',
-        badgeText: label,
-        noteLabel: label,
-      };
-    }
-    if (!engine || engine === 'local-cv') {
-      return {
-        engineKey: 'local-cv',
-        kind: 'local-cv',
-        badgeText: 'Offline CV (set OLLAMA_MODEL or GEMINI_API_KEY for AI Vision)',
-        noteLabel: 'Offline CV',
-      };
-    }
-    return {
-      engineKey: engine,
-      kind: engine,
-      badgeText: engine,
-      noteLabel: engine,
-    };
-  }
-
-  function renderAnalysis(analysis) {
-    currentAnalysis = analysis || null;
-    if (!analysis) {
-      if (aiResults) aiResults.hidden = true;
-      if (aiEmpty) aiEmpty.hidden = false;
-      if (aiEngineBadge) {
-        aiEngineBadge.hidden = true;
-        aiEngineBadge.textContent = '';
-        delete aiEngineBadge.dataset.engine;
-      }
-      if (aiSafetyAlert) {
-        aiSafetyAlert.hidden = true;
-        aiSafetyAlert.textContent = '';
-      }
-      if (aiRecommendations) {
-        aiRecommendations.replaceChildren();
+      if (pinMiniPreviewImg) {
+        pinMiniPreviewImg.removeAttribute('src');
       }
       return;
     }
 
-    if (aiEmpty) aiEmpty.hidden = true;
-    if (aiResults) aiResults.hidden = false;
+    pinCardUnpinned.classList.add('is-hidden');
+    pinCardPinned.classList.remove('is-hidden');
 
-    if (aiEngineBadge) {
-      const engineInfo = describeAnalysisEngine(analysis.engine);
-      aiEngineBadge.dataset.engine = engineInfo.engineKey;
-      aiEngineBadge.textContent = engineInfo.badgeText;
-      aiEngineBadge.hidden = false;
+    const plan = floorPlansById.get(planId);
+    if (pinCardPlanName) {
+      pinCardPlanName.textContent = (plan && plan.name) || 'Floor plan #' + planId;
     }
-
-    if (aiCrackBadge) {
-      const detected = Boolean(analysis.crack_detected);
-      const pattern = analysis.pattern || '';
-      aiCrackBadge.dataset.detected = detected ? 'true' : 'false';
-      if (pattern === 'Non-construction / Graphic image') {
-        aiCrackBadge.textContent = 'Non-Construction Image';
-      } else if (detected) {
-        if (pattern === 'Hole / Spalling / Impact Damage') {
-          aiCrackBadge.textContent = 'Hole / Damage Detected';
-        } else if (pattern === 'Surface Staining / Moisture') {
-          aiCrackBadge.textContent = 'Moisture / Stain Detected';
-        } else if (pattern === 'Installation / Safety Defect') {
-          aiCrackBadge.textContent = 'Defect Detected';
-        } else {
-          aiCrackBadge.textContent = 'Crack Detected';
-        }
-      } else if (pattern === 'Hole / Spalling / Impact Damage') {
-        aiCrackBadge.textContent = 'Hole / Damage Noted';
-      } else if (pattern === 'Surface Staining / Moisture') {
-        aiCrackBadge.textContent = 'Moisture / Stain Noted';
-      } else if (pattern === 'Installation / Safety Defect') {
-        aiCrackBadge.textContent = 'Defect Noted';
-      } else {
-        aiCrackBadge.textContent = 'No Defect Detected';
-      }
+    if (pinCardPlanLevel) {
+      const level = plan && plan.level ? plan.level : '';
+      pinCardPlanLevel.textContent = level;
+      pinCardPlanLevel.classList.toggle('is-hidden', !level);
     }
-
-    if (aiSeverityBadge) {
-      const severity = analysis.severity || 'None';
-      aiSeverityBadge.dataset.severity = severity;
-      aiSeverityBadge.textContent = 'Severity: ' + severity;
+    if (viewOnPlanLink) {
+      viewOnPlanLink.href = '/floor-plans?plan=' + planId + '&defect=' + defect.id;
     }
-
-    if (aiPattern) {
-      aiPattern.textContent = analysis.pattern || 'None detected';
+    if (pinMiniPreviewImg) {
+      const imgUrl = plan && isSafeFloorPlanURL(plan.image_url)
+        ? plan.image_url
+        : '/api/floor-plans/' + planId + '/image';
+      pinMiniPreviewImg.src = imgUrl;
+      pinMiniPreviewImg.alt = (plan && plan.name ? plan.name : 'Floor plan') + ' preview';
     }
-
-    if (aiCoverage) {
-      const cov = Number(analysis.crack_coverage_pct || 0);
-      aiCoverage.textContent = cov.toFixed(1) + '%';
-    }
-
-    const confPct = Math.min(100, Math.max(0, Math.round(Number(analysis.confidence || 0) * 100)));
-    if (aiConfidenceBar) {
-      aiConfidenceBar.value = confPct;
-    }
-    if (aiConfidenceLabel) {
-      aiConfidenceLabel.textContent = confPct + '%';
-    }
-
-    if (aiSafetyAlert) {
-      if (analysis.safety_flag) {
-        aiSafetyAlert.textContent =
-          analysis.safety_note || 'Potential safety hazard detected; arrange qualified inspection.';
-        aiSafetyAlert.hidden = false;
-      } else {
-        aiSafetyAlert.textContent = '';
-        aiSafetyAlert.hidden = true;
-      }
-    }
-
-    if (aiSummary) {
-      aiSummary.textContent = analysis.summary || '';
-    }
-
-    if (aiSuggestedCategory) {
-      const cat = analysis.suggested_category || 'General';
-      aiSuggestedCategory.textContent = cat;
-      aiSuggestedCategory.dataset.category = cat;
-    }
-
-    if (aiSuggestedPriority) {
-      const prio = analysis.suggested_priority || 'Medium';
-      aiSuggestedPriority.textContent = prio;
-      aiSuggestedPriority.dataset.priority = prio;
-    }
-
-    if (aiRecommendations) {
-      const recs = Array.isArray(analysis.recommendations) ? analysis.recommendations : [];
-      const fragment = document.createDocumentFragment();
-      if (recs.length === 0) {
-        const li = document.createElement('li');
-        li.textContent = 'No specific remediation steps recommended.';
-        fragment.appendChild(li);
-      } else {
-        for (const rec of recs) {
-          const li = document.createElement('li');
-          li.textContent = String(rec);
-          fragment.appendChild(li);
-        }
-      }
-      aiRecommendations.replaceChildren(fragment);
+    if (pinMiniDot) {
+      const xPct = Math.min(100, Math.max(0, Number(defect.pin_x || 0) * 100));
+      const yPct = Math.min(100, Math.max(0, Number(defect.pin_y || 0) * 100));
+      pinMiniDot.style.left = xPct + '%';
+      pinMiniDot.style.top = yPct + '%';
+      pinMiniDot.dataset.priority = defect.priority || 'Medium';
+      pinMiniDot.dataset.status = defect.status || 'Open';
     }
   }
 
-  function formatAnalysisNote(analysis) {
-    const confPct = Math.min(100, Math.max(0, Math.round(Number(analysis.confidence || 0) * 100)));
-    const cov = Number(analysis.crack_coverage_pct || 0).toFixed(1);
-    const engineLabel = describeAnalysisEngine(analysis.engine).noteLabel;
-    const lines = [
-      'AI Crack Analysis (' + engineLabel + ')',
-      'Status: ' +
-        (analysis.crack_detected ? 'Crack detected' : 'No crack detected') +
-        ' | Severity: ' +
-        (analysis.severity || 'None') +
-        ' | Confidence: ' +
-        confPct +
-        '% | Coverage: ' +
-        cov +
-        '%',
-    ];
-    if (analysis.pattern) {
-      lines.push('Pattern: ' + analysis.pattern);
-    }
-    lines.push(
-      'Suggested: ' +
-        (analysis.suggested_category || 'General') +
-        ' / ' +
-        (analysis.suggested_priority || 'Medium') +
-        ' priority'
-    );
-    if (analysis.safety_flag && analysis.safety_note) {
-      lines.push('Safety alert: ' + analysis.safety_note);
-    }
-    if (analysis.summary) {
-      lines.push('Summary: ' + analysis.summary);
-    }
-    const recs = Array.isArray(analysis.recommendations) ? analysis.recommendations : [];
-    if (recs.length > 0) {
-      lines.push('Recommendations:');
-      for (const rec of recs) {
-        lines.push('- ' + String(rec));
+  async function ensureFloorPlansLoaded() {
+    if (floorPlansLoaded) return;
+    try {
+      const data = await apiFetch('/api/floor-plans');
+      const list = (data && data.floor_plans) || [];
+      floorPlansById.clear();
+      for (const plan of list) {
+        floorPlansById.set(Number(plan.id), plan);
       }
+      floorPlansLoaded = true;
+    } catch (_) {
+      // Non-fatal: fallback labels/URLs still work.
     }
-    const full = lines.join('\n');
-    return full.length > 995 ? full.slice(0, 992) + '...' : full;
   }
 
   async function loadModalDetails(defectId) {
     const seq = ++modalLoadSeq;
     showInlineError(photosError, '');
     showInlineError(notesError, '');
-    showInlineError(aiError, '');
+    showInlineError(pinCardError, '');
 
     if (photosGallery) {
       const loading = document.createElement('p');
@@ -1857,13 +1726,16 @@
       notesTimeline.replaceChildren(loading);
     }
 
-    const [photosResult, notesResult, analysisResult] = await Promise.allSettled([
+    const [photosResult, notesResult] = await Promise.allSettled([
       apiFetch('/api/defects/' + defectId + '/photos'),
       apiFetch('/api/defects/' + defectId + '/notes'),
-      apiFetch('/api/defects/' + defectId + '/analysis'),
+      ensureFloorPlansLoaded(),
     ]);
 
     if (seq !== modalLoadSeq || editingId !== defectId) return;
+
+    const currentDefect = defectsById.get(defectId);
+    renderFloorPlanPinCard(currentDefect);
 
     if (photosResult.status === 'fulfilled') {
       const photos = (photosResult.value && photosResult.value.photos) || [];
@@ -1887,23 +1759,158 @@
         (notesResult.reason && notesResult.reason.message) || 'Unable to load activity log.'
       );
     }
-
-    if (analysisResult.status === 'fulfilled') {
-      const analysis = analysisResult.value ? analysisResult.value.analysis : null;
-      renderAnalysis(analysis);
-    } else {
-      renderAnalysis(null);
-      showInlineError(
-        aiError,
-        (analysisResult.reason && analysisResult.reason.message) ||
-          'Unable to load saved AI analysis.'
-      );
-    }
   }
 
   // ---------------------------------------------------------------------------
-  // Modals (Edit & Delete)
+  // Modals (Edit & Delete) + Role Workflow Action Bar
   // ---------------------------------------------------------------------------
+  function renderModalRoleActions(defect) {
+    if (!modalRoleActions || !defect) return;
+    const status = defect.status || 'Open';
+    if (roleActionStatus) {
+      roleActionStatus.textContent = status;
+      roleActionStatus.dataset.status = status;
+    }
+
+    const showStart = isContractor && status === 'Open';
+    const showSubmit = isContractor && (status === 'Open' || status === 'In progress');
+    const showVerify = isInspector && status === 'Ready for review';
+    const showReject = isInspector && status === 'Ready for review';
+    const hasButtons = showStart || showSubmit || showVerify || showReject;
+
+    if (actionStartWork) actionStartWork.classList.toggle('is-hidden', !showStart);
+    if (actionSubmitReview) actionSubmitReview.classList.toggle('is-hidden', !showSubmit);
+    if (actionVerifyResolve) actionVerifyResolve.classList.toggle('is-hidden', !showVerify);
+    if (actionReopenReject) actionReopenReject.classList.toggle('is-hidden', !showReject);
+    if (roleActionNote) {
+      roleActionNote.classList.toggle('is-hidden', !hasButtons);
+      roleActionNote.value = '';
+    }
+
+    let hint = '';
+    if (showVerify) {
+      hint = 'Contractor submitted a fix. Verify the work and resolve or reopen with feedback.';
+    } else if (showStart) {
+      hint = 'Start remediation work or submit your fix once completed.';
+    } else if (showSubmit) {
+      hint = 'Upload fix photos below and submit for inspector verification when ready.';
+    } else if (isContractor && status === 'Ready for review') {
+      hint = 'Fix submitted — waiting for inspector verification.';
+    }
+
+    if (roleActionHint) {
+      roleActionHint.textContent = hint;
+    }
+
+    const shouldShowBar = hasButtons || (isContractor && status === 'Ready for review');
+    modalRoleActions.classList.toggle('is-hidden', !shouldShowBar);
+  }
+
+  async function handleModalStatusAction(nextStatus, btn) {
+    if (editingId === null || isViewer) return;
+    const id = editingId;
+    const noteText = roleActionNote ? roleActionNote.value.trim() : '';
+    const actionButtons = [
+      actionStartWork,
+      actionSubmitReview,
+      actionVerifyResolve,
+      actionReopenReject,
+    ].filter(Boolean);
+
+    showInlineError(editError, '');
+    for (const b of actionButtons) b.disabled = true;
+
+    try {
+      const payload = { status: nextStatus };
+      if (noteText) {
+        payload.note = noteText;
+      }
+      const data = await apiFetch('/api/defects/' + id + '/status', {
+        method: 'POST',
+        body: payload,
+      });
+      if (editingId !== id) return;
+      const updated = (data && data.defect) || Object.assign({}, defectsById.get(id), {
+        status: nextStatus,
+      });
+      replaceDefectRow(updated);
+      if (editStatus) editStatus.value = updated.status || nextStatus;
+      renderModalRoleActions(updated);
+      renderFloorPlanPinCard(updated);
+      if (data && data.summary) {
+        renderSummary(data.summary);
+      } else {
+        refreshSummary();
+      }
+      loadModalDetails(id);
+
+      const msg = 'Defect ' + formatRef(id) + ' marked as ' + nextStatus + '.';
+      showBanner(msg, 'success');
+      showToast(msg, 'success');
+
+      const statusFilteredOut =
+        filterStatus && filterStatus.value && filterStatus.value !== nextStatus;
+      if (statusFilteredOut) {
+        loadDefects();
+      }
+    } catch (err) {
+      const msg = (err && err.message) || 'Unable to update status.';
+      showInlineError(editError, msg);
+      showToast(msg, 'error');
+    } finally {
+      for (const b of actionButtons) b.disabled = false;
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  if (actionStartWork) {
+    actionStartWork.addEventListener('click', () => {
+      handleModalStatusAction('In progress', actionStartWork);
+    });
+  }
+  if (actionSubmitReview) {
+    actionSubmitReview.addEventListener('click', () => {
+      handleModalStatusAction('Ready for review', actionSubmitReview);
+    });
+  }
+  if (actionVerifyResolve) {
+    actionVerifyResolve.addEventListener('click', () => {
+      handleModalStatusAction('Resolved', actionVerifyResolve);
+    });
+  }
+  if (actionReopenReject) {
+    actionReopenReject.addEventListener('click', () => {
+      handleModalStatusAction('In progress', actionReopenReject);
+    });
+  }
+
+  function applyModalPermissions() {
+    const readOnlyMeta = !isInspector;
+    const textInputs = [editTitle, editLocation, editDueDate, editDescription];
+    for (const el of textInputs) {
+      if (el) el.readOnly = readOnlyMeta;
+    }
+    const selectInputs = [editCategory, editPriority, editStatus, editAssignee];
+    for (const el of selectInputs) {
+      if (el) el.disabled = readOnlyMeta;
+    }
+    if (editSave) {
+      editSave.classList.toggle('is-hidden', readOnlyMeta);
+    }
+    if (photoUploadForm) {
+      photoUploadForm.classList.toggle('is-hidden', isViewer);
+    }
+    if (noteForm) {
+      noteForm.classList.toggle('is-hidden', isViewer);
+    }
+    if (noteAuthor && userDisplayName) {
+      noteAuthor.value = userDisplayName;
+      if (isContractor) {
+        noteAuthor.readOnly = true;
+      }
+    }
+  }
+
   function openEditDialog(id, options) {
     const defect = defectsById.get(id);
     if (!defect || !editDialog) return;
@@ -1917,7 +1924,9 @@
     if (editCategory) editCategory.value = defect.category || 'General';
     if (editPriority) editPriority.value = defect.priority || 'Medium';
     if (editStatus) editStatus.value = defect.status || 'Open';
-    if (editAssignee) editAssignee.value = defect.assignee || '';
+    if (editAssignee) {
+      populateAssigneeSelect(editAssignee, teamUsers, defect.assignee || '');
+    }
     if (editDueDate) editDueDate.value = defect.due_date || '';
     if (editDescription) editDescription.value = defect.description || '';
     if (photosCount) photosCount.textContent = String(defect.photo_count || 0);
@@ -1925,29 +1934,30 @@
     updateSelectedPhotoName(null);
     if (noteBody) noteBody.value = '';
 
+    applyModalPermissions();
+    renderModalRoleActions(defect);
+
     showInlineError(editError, '');
     showInlineError(photosError, '');
     showInlineError(notesError, '');
-    showInlineError(aiError, '');
-    currentPhotos = [];
-    populateAiPhotoSelect([]);
-    renderAnalysis(null);
+    showInlineError(pinCardError, '');
+    renderFloorPlanPinCard(defect);
 
     if (!editDialog.open) {
       editDialog.showModal();
     }
     if (options && options.focusPhotos && photosGallery) {
       photosGallery.scrollIntoView({ behavior: 'smooth', block: 'center' });
-    } else if (editTitle) {
+    } else if (isInspector && editTitle) {
       editTitle.focus();
+    } else if (editClose) {
+      editClose.focus();
     }
     loadModalDetails(id);
   }
 
   function closeEditDialog() {
     editingId = null;
-    currentPhotos = [];
-    currentAnalysis = null;
     modalLoadSeq++;
     if (editDialog && editDialog.open) {
       editDialog.close();
@@ -2031,6 +2041,7 @@
         reportForm.reset();
         if (priorityInput) priorityInput.value = 'Medium';
         if (categoryInput) categoryInput.value = 'General';
+        if (assigneeInput) assigneeInput.value = '';
         clearReportPhotoQueue();
 
         if (data && data.summary) {
@@ -2064,6 +2075,7 @@
           showBanner(msg, 'success');
           showToast(msg, 'success');
         }
+        setReportPanelOpen(false, false);
         await loadDefects();
       } catch (err) {
         const msg = (err && err.message) || 'Unable to save defect.';
@@ -2098,13 +2110,6 @@
     });
   }
 
-  if (filterStatus) {
-    filterStatus.addEventListener('change', () => {
-      syncStatusTabs(filterStatus.value);
-      loadDefects();
-    });
-  }
-
   if (filterPriority) {
     filterPriority.addEventListener('change', () => {
       loadDefects();
@@ -2117,8 +2122,22 @@
     });
   }
 
+  if (filterLocation) {
+    filterLocation.addEventListener('change', () => {
+      loadDefects();
+    });
+  }
+
   if (filterOverdue) {
     filterOverdue.addEventListener('change', () => {
+      loadDefects();
+    });
+  }
+
+  if (filterAssignedMe) {
+    filterAssignedMe.addEventListener('click', () => {
+      assignedToMeOnly = !assignedToMeOnly;
+      syncAssignedMeButton();
       loadDefects();
     });
   }
@@ -2133,7 +2152,10 @@
       if (filterStatus) filterStatus.value = '';
       if (filterPriority) filterPriority.value = '';
       if (filterCategory) filterCategory.value = '';
+      if (filterLocation) filterLocation.value = '';
       if (filterOverdue) filterOverdue.checked = false;
+      assignedToMeOnly = false;
+      syncAssignedMeButton();
       syncStatusTabs('');
       loadDefects();
     });
@@ -2142,7 +2164,7 @@
   if (editForm) {
     editForm.addEventListener('submit', async (e) => {
       e.preventDefault();
-      if (editingId === null) return;
+      if (!isInspector || editingId === null) return;
       showInlineError(editError, '');
 
       const id = editingId;
@@ -2189,124 +2211,34 @@
     });
   }
 
-  if (aiAnalyzeBtn) {
-    aiAnalyzeBtn.addEventListener('click', async () => {
+  if (unpinDefectBtn) {
+    unpinDefectBtn.addEventListener('click', async () => {
       if (editingId === null) return;
-      showInlineError(aiError, '');
+      showInlineError(pinCardError, '');
 
       const id = editingId;
-      const rawSelection = aiPhotoSelect ? aiPhotoSelect.value : '0';
-      let payload = {};
-      if (rawSelection === 'all') {
-        payload = { all_photos: true };
-      } else {
-        const selectedPhotoId = Number(rawSelection || 0);
-        if (selectedPhotoId > 0) {
-          payload = { photo_id: selectedPhotoId };
-        }
-      }
-
-      aiAnalyzeBtn.disabled = true;
-      aiAnalyzeBtn.textContent = rawSelection === 'all' ? 'Analyzing multiple angles…' : 'Analyzing…';
-
+      unpinDefectBtn.disabled = true;
       try {
-        const data = await apiFetch('/api/defects/' + id + '/analyze', {
-          method: 'POST',
-          body: payload,
+        const data = await apiFetch('/api/defects/' + id + '/pin', {
+          method: 'PUT',
+          body: { floor_plan_id: 0, pin_x: 0, pin_y: 0 },
         });
         if (editingId !== id) return;
-        if (data && data.analysis) {
-          renderAnalysis(data.analysis);
-        }
-        showToast('AI crack analysis complete.', 'success');
-      } catch (err) {
-        if (editingId !== id) return;
-        const msg = (err && err.message) || 'Unable to run AI analysis.';
-        showInlineError(aiError, msg);
-        showToast(msg, 'error');
-      } finally {
-        aiAnalyzeBtn.disabled = false;
-        aiAnalyzeBtn.textContent = 'Analyze for Cracks & Suggestions';
-      }
-    });
-  }
-
-  if (aiApplyBtn) {
-    aiApplyBtn.addEventListener('click', async () => {
-      if (editingId === null || !currentAnalysis) return;
-      showInlineError(aiError, '');
-
-      const id = editingId;
-      const category = currentAnalysis.suggested_category || 'General';
-      const priority = currentAnalysis.suggested_priority || 'Medium';
-
-      aiApplyBtn.disabled = true;
-      try {
-        const data = await apiFetch('/api/defects/' + id, {
-          method: 'PATCH',
-          body: { category, priority },
+        const updated = (data && data.defect) || Object.assign({}, defectsById.get(id), {
+          floor_plan_id: 0,
+          pin_x: 0,
+          pin_y: 0,
         });
-        if (editingId !== id) return;
-        if (data && data.defect) {
-          if (editCategory) editCategory.value = data.defect.category || 'General';
-          if (editPriority) editPriority.value = data.defect.priority || 'Medium';
-          replaceDefectRow(data.defect);
-        }
-        if (data && data.summary) {
-          renderSummary(data.summary);
-        }
-        showToast('Applied AI suggestions (' + category + ' · ' + priority + ').', 'success');
-
-        const categoryFilteredOut =
-          filterCategory && filterCategory.value && filterCategory.value !== category;
-        const priorityFilteredOut =
-          filterPriority && filterPriority.value && filterPriority.value !== priority;
-        if (categoryFilteredOut || priorityFilteredOut) {
-          loadDefects();
-        }
+        replaceDefectRow(updated);
+        renderFloorPlanPinCard(updated);
+        showToast('Defect ' + formatRef(id) + ' unpinned from floor plan.', 'info');
       } catch (err) {
         if (editingId !== id) return;
-        const msg = (err && err.message) || 'Unable to apply AI suggestions.';
-        showInlineError(aiError, msg);
+        const msg = (err && err.message) || 'Unable to unpin defect.';
+        showInlineError(pinCardError, msg);
         showToast(msg, 'error');
       } finally {
-        aiApplyBtn.disabled = false;
-      }
-    });
-  }
-
-  if (aiSaveNoteBtn) {
-    aiSaveNoteBtn.addEventListener('click', async () => {
-      if (editingId === null || !currentAnalysis) return;
-      showInlineError(aiError, '');
-      showInlineError(notesError, '');
-
-      const id = editingId;
-      const bodyText = formatAnalysisNote(currentAnalysis);
-
-      aiSaveNoteBtn.disabled = true;
-      try {
-        const data = await apiFetch('/api/defects/' + id + '/notes', {
-          method: 'POST',
-          body: {
-            author: 'AI Inspector',
-            body: bodyText,
-          },
-        });
-        if (editingId !== id) return;
-        if (data && data.note && notesTimeline) {
-          const empty = notesTimeline.querySelector('.modal-empty');
-          if (empty) empty.remove();
-          notesTimeline.appendChild(createNoteItem(data.note));
-        }
-        showToast('AI report saved to activity log.', 'success');
-      } catch (err) {
-        if (editingId !== id) return;
-        const msg = (err && err.message) || 'Unable to save AI report to notes.';
-        showInlineError(aiError, msg);
-        showToast(msg, 'error');
-      } finally {
-        aiSaveNoteBtn.disabled = false;
+        unpinDefectBtn.disabled = false;
       }
     });
   }
@@ -2381,7 +2313,6 @@
         if (defectsById.size === 0) {
           tbody.replaceChildren(createEmptyRow(hasActiveFilters()));
         }
-        renderBoard(Array.from(defectsById.values()));
         updateRegisterNote(defectsById.size);
         closeDeleteDialog();
         const msg = 'Defect ' + formatRef(id) + ' deleted.';
@@ -2408,7 +2339,9 @@
     });
   }
 
+  applyInitialFilterURLParams();
   syncStatusTabs(filterStatus ? filterStatus.value : '');
   updateExportLink();
+  loadTeamUsers();
   loadDefects();
 })();

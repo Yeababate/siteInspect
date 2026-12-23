@@ -1,0 +1,208 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="csrf-token" content="{{.CSRF}}">
+    <title>Snagging Report — {{if .ActiveProject.Name}}{{.ActiveProject.Name}} — {{end}}SiteInspect</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/report.js" defer></script>
+  </head>
+  <body class="report-body">
+    <div class="report-toolbar no-print">
+      <div class="wrap report-toolbar-inner">
+        <div class="row-actions">
+          <a href="/defects" class="button-secondary">
+            <span aria-hidden="true">←</span> Back to Defect register
+          </a>
+          {{if .FilterSummary}}
+          <span class="report-filter-pill">{{.FilterSummary}}</span>
+          {{end}}
+        </div>
+        <button type="button" id="report-print-btn" class="button">Print / Save as PDF</button>
+      </div>
+    </div>
+
+    <main class="report-page">
+      <header class="report-header">
+        <div class="report-brand">
+          <span class="brand-mark" aria-hidden="true">
+            <img src="/static/img/logo.svg" alt="" width="36" height="36">
+          </span>
+          <div>
+            <p class="report-eyebrow">SiteInspect Snagging Report</p>
+            <h1>{{if .ActiveProject.Name}}{{.ActiveProject.Name}}{{else}}Site Inspection{{end}}{{if .ActiveProject.Code}} <span class="tag">{{.ActiveProject.Code}}</span>{{end}}</h1>
+            {{if .ActiveProject.Location}}
+            <p class="report-location">{{.ActiveProject.Location}}</p>
+            {{end}}
+          </div>
+        </div>
+        <dl class="report-meta">
+          <div>
+            <dt>Generated</dt>
+            <dd>{{.GeneratedAt}}</dd>
+          </div>
+          <div>
+            <dt>Prepared by</dt>
+            <dd>{{.User.DisplayName}}</dd>
+          </div>
+          {{if .FilterSummary}}
+          <div>
+            <dt>Scope</dt>
+            <dd>{{.FilterSummary}}</dd>
+          </div>
+          {{end}}
+        </dl>
+      </header>
+
+      <section class="report-summary-grid" aria-label="Defect summary">
+        <div class="stat-card" data-tone="total">
+          <span>Total</span>
+          <strong>{{.Summary.Total}}</strong>
+        </div>
+        <div class="stat-card" data-tone="open">
+          <span>Open</span>
+          <strong>{{.Summary.Open}}</strong>
+        </div>
+        <div class="stat-card" data-tone="progress">
+          <span>In progress</span>
+          <strong>{{.Summary.InProgress}}</strong>
+        </div>
+        <div class="stat-card" data-tone="review">
+          <span>Ready for review</span>
+          <strong>{{.Summary.ReadyForReview}}</strong>
+        </div>
+        <div class="stat-card" data-tone="resolved">
+          <span>Resolved</span>
+          <strong>{{.Summary.Resolved}}</strong>
+        </div>
+      </section>
+
+      {{if .FloorPlans}}
+      <section class="report-section" aria-labelledby="report-plans-heading">
+        <h2 id="report-plans-heading">Floor Plan Pin Maps</h2>
+        {{range .FloorPlans}}
+        <article class="report-plan-card">
+          <div class="report-plan-head">
+            <div>
+              <h3>{{.Plan.Name}}</h3>
+              {{if .Plan.Level}}<p class="note">{{.Plan.Level}}</p>{{end}}
+            </div>
+            <span class="note">{{len .Pins}} {{if eq (len .Pins) 1}}pinned defect{{else}}pinned defects{{end}}</span>
+          </div>
+          <div class="report-plan-stage">
+            <img src="{{.Plan.ImageURL}}" alt="{{.Plan.Name}}">
+            {{range .Pins}}
+            <span class="report-pin" data-x="{{.PinX}}" data-y="{{.PinY}}" data-status="{{.Status}}" title="#{{printf "%03d" .ID}} {{.Title}} ({{.Status}})">{{.ID}}</span>
+            {{end}}
+          </div>
+          {{if .Pins}}
+          <ul class="report-pin-legend">
+            {{range .Pins}}
+            <li>
+              <span class="reference">#{{printf "%03d" .ID}}</span>
+              <span>{{.Title}}</span>
+              <span class="status-label" data-status="{{.Status}}">{{.Status}}</span>
+            </li>
+            {{end}}
+          </ul>
+          {{end}}
+        </article>
+        {{end}}
+      </section>
+      {{end}}
+
+      <section class="report-section" aria-labelledby="report-defects-heading">
+        <h2 id="report-defects-heading">Defect Details</h2>
+        {{if .Defects}}
+        {{range .Defects}}
+        {{$defectID := .Defect.ID}}
+        <article class="report-defect-card" id="report-defect-{{.Defect.ID}}">
+          <div class="report-defect-head">
+            <div class="report-defect-title-group">
+              <span class="reference">#{{printf "%03d" .Defect.ID}}</span>
+              <h3>{{.Defect.Title}}</h3>
+            </div>
+            <div class="report-defect-badges">
+              {{if .Defect.Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
+              <span class="badge" data-priority="{{.Defect.Priority}}">{{.Defect.Priority}} priority</span>
+              <span class="status-label" data-status="{{.Defect.Status}}">{{.Defect.Status}}</span>
+            </div>
+          </div>
+
+          <dl class="report-defect-meta">
+            {{if .Defect.Category}}
+            <div>
+              <dt>Category</dt>
+              <dd><span class="category-tag" data-category="{{.Defect.Category}}">{{.Defect.Category}}</span></dd>
+            </div>
+            {{end}}
+            {{if .Defect.Location}}
+            <div>
+              <dt>Location</dt>
+              <dd>{{.Defect.Location}}</dd>
+            </div>
+            {{end}}
+            <div>
+              <dt>Assignee</dt>
+              <dd>{{if .Defect.Assignee}}{{.Defect.Assignee}}{{else}}Unassigned{{end}}</dd>
+            </div>
+            {{if .Defect.DueDate}}
+            <div>
+              <dt>Due date</dt>
+              <dd class="due-date">{{.Defect.DueDate}}</dd>
+            </div>
+            {{end}}
+            {{if .FloorPlanName}}
+            <div>
+              <dt>Floor plan</dt>
+              <dd>{{.FloorPlanName}}</dd>
+            </div>
+            {{end}}
+          </dl>
+
+          {{if .Defect.Description}}
+          <p class="report-defect-desc">{{.Defect.Description}}</p>
+          {{end}}
+
+          {{if .Photos}}
+          <div class="report-photos-grid">
+            {{range .Photos}}
+            <figure class="report-photo-item">
+              <img src="/api/defects/{{$defectID}}/photos/{{.ID}}" alt="{{.Filename}}">
+              {{if .Filename}}<figcaption>{{.Filename}}</figcaption>{{end}}
+            </figure>
+            {{end}}
+          </div>
+          {{end}}
+
+          {{if .Notes}}
+          <div class="report-notes-block">
+            <h4>Activity &amp; Notes</h4>
+            <ul class="report-notes-list">
+              {{range .Notes}}
+              <li data-kind="{{.Kind}}">
+                <div class="report-note-head">
+                  <strong>{{if .Author}}{{.Author}}{{else}}System{{end}}</strong>
+                  <span class="note-time">{{.CreatedAt}}</span>
+                </div>
+                <p>{{.Body}}</p>
+              </li>
+              {{end}}
+            </ul>
+          </div>
+          {{end}}
+        </article>
+        {{end}}
+        {{else}}
+        <div class="empty-overview">
+          <h3>No defects match the current report filters</h3>
+          <p>Return to the defect register to adjust your filters or add observations.</p>
+        </div>
+        {{end}}
+      </section>
+    </main>
+  </body>
+</html>

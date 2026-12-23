@@ -1,0 +1,66 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#6100fe">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="csrf-token" content="{{.CSRF}}">
+    <title>Sign in — SiteInspect</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/auth.js" defer></script>
+  </head>
+  <body>
+    <main class="auth-shell">
+      <section class="auth-card" aria-labelledby="login-heading">
+        <div class="auth-header">
+          <a class="brand" href="/" aria-label="SiteInspect home">
+            <span class="brand-mark" aria-hidden="true">
+              <img src="/static/img/logo.svg" alt="" width="36" height="36">
+            </span>
+            <span class="brand-name">SiteInspect</span>
+          </a>
+        </div>
+
+        <div class="auth-copy">
+          <h1 id="login-heading">Sign in</h1>
+          <p class="intro">Enter your SiteInspect credentials to access site observations and floor plans.</p>
+        </div>
+
+        <p id="auth-error" class="form-error is-hidden" role="alert"></p>
+
+        <form id="login-form" class="auth-form" method="post" action="/api/auth/login" novalidate>
+          <div class="field">
+            <label for="login-username">Username</label>
+            <input id="login-username" name="username" type="text" autocomplete="username" maxlength="80" placeholder="e.g. inspector" required>
+          </div>
+          <div class="field">
+            <label for="login-password">Password</label>
+            <div class="password-field">
+              <input id="login-password" name="password" type="password" autocomplete="current-password" required>
+              <button type="button" class="password-toggle-btn" aria-label="Show password" aria-pressed="false">
+                <svg class="icon-eye" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M1 12s4-8 11-8 11 8 11 8-4 8-11 8-11-8-11-8z"></path>
+                  <circle cx="12" cy="12" r="3"></circle>
+                </svg>
+                <svg class="icon-eye-off" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M17.94 17.94A10.07 10.07 0 0 1 12 20c-7 0-11-8-11-8a18.45 18.45 0 0 1 5.06-5.94"></path>
+                  <path d="M9.9 4.24A9.12 9.12 0 0 1 12 4c7 0 11 8 11 8a18.5 18.5 0 0 1-2.16 3.19"></path>
+                  <line x1="1" y1="1" x2="23" y2="23"></line>
+                </svg>
+              </button>
+            </div>
+            <p class="auth-helper-link"><a href="/forgot-password">Forgot password?</a></p>
+          </div>
+          <div class="form-actions">
+            <button id="login-submit" class="button" type="submit">Sign in <span aria-hidden="true">→</span></button>
+          </div>
+        </form>
+        <p class="auth-footer-link"><a href="/">← Back to SiteInspect</a></p>
+      </section>
+    </main>
+  </body>
+</html>

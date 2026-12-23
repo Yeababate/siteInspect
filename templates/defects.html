@@ -3,79 +3,40 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="color-scheme" content="light dark">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#6100fe">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.webmanifest">
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>Defect register — SiteInspect</title>
-    <script src="/static/js/theme.js"></script>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/auth.js" defer></script>
     <script src="/static/js/app.js" defer></script>
   </head>
-  <body>
-    <div class="topbar">
-      <header class="nav wrap">
-        <a class="brand" href="/" aria-label="SiteInspect home">
-          <span class="brand-mark" aria-hidden="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <rect x="3" y="3" width="18" height="18" rx="3"></rect>
-              <path d="M9 12l2 2 4-4"></path>
-              <path d="M3 9h18"></path>
-            </svg>
-          </span>
-          <span class="brand-name">SiteInspect</span>
-        </a>
-        <div class="nav-actions">
-          <nav class="nav-links" aria-label="Main navigation">
-            <a href="/">Overview</a>
-            <a href="/defects" aria-current="page">Defect register</a>
-          </nav>
-          <button type="button" id="theme-toggle" class="theme-toggle" aria-label="Toggle dark mode" aria-pressed="false">
-            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
-            </svg>
-            <span class="theme-toggle-label">Dark</span>
-          </button>
-        </div>
-      </header>
-    </div>
-    <main class="wrap register">
-      <div class="register-heading">
+  <body class="has-app-shell" data-user-role="{{.User.Role}}" data-user-name="{{.User.DisplayName}}" data-user-username="{{.User.Username}}">
+{{template "app_shell_start" .}}
+    <main class="wrap register{{if .Error}} is-reporting{{end}}">
+      <div class="register-heading" id="register-heading"{{if .Error}} hidden{{end}}>
         <div>
           <h1>Defect register</h1>
           <p class="intro">Log, filter, and track site observations through resolution.</p>
         </div>
-        <button type="button" id="toggle-report" class="button" aria-expanded="true" aria-controls="report-panel">+ Report defect</button>
+        <div class="row-actions">
+          <a id="export-pdf" class="button-secondary" href="/api/defects/export.pdf" download="siteinspect-defects.pdf">Export PDF</a>
+          {{if .IsInspector}}<button type="button" id="toggle-report" class="button" aria-expanded="{{if .Error}}true{{else}}false{{end}}" aria-controls="report-panel"><span aria-hidden="true">+</span> Report defect</button>{{end}}
+        </div>
       </div>
 
-      <section class="overview-stats register-stats" aria-label="Defect summary" data-summary-strip>
-        <div class="stat-card" data-tone="total">
-          <span>Total defects</span>
-          <strong id="stat-total" data-summary-total>—</strong>
-        </div>
-        <div class="stat-card" data-tone="open">
-          <span>Open</span>
-          <strong id="stat-open" data-summary-open>—</strong>
-        </div>
-        <div class="stat-card" data-tone="progress">
-          <span>In progress</span>
-          <strong id="stat-in-progress" data-summary-in-progress>—</strong>
-        </div>
-        <div class="stat-card" data-tone="resolved">
-          <span>Resolved</span>
-          <strong id="stat-resolved" data-summary-resolved>—</strong>
-        </div>
-        <div class="stat-card" data-tone="high" data-summary-high-open-card>
-          <span>High open</span>
-          <strong id="stat-high-open" data-summary-high-open>—</strong>
-        </div>
-        <div class="stat-card" data-tone="overdue" data-summary-overdue-card>
-          <span>Overdue</span>
-          <strong id="stat-overdue" data-summary-overdue>—</strong>
-        </div>
-      </section>
+      <div id="status-banner" class="status-banner is-hidden" role="status" aria-live="polite"></div>
 
-      <section id="report-panel" class="report report-panel" aria-labelledby="report-heading">
-        <h2 id="report-heading">Report a defect</h2>
-        <p class="note">New observations start with Open status.</p>
+      {{if .IsInspector}}
+      <section id="report-panel" class="report report-panel{{if not .Error}} is-collapsed{{end}}" aria-labelledby="report-heading">
+        <div class="report-panel-header">
+          <button type="button" id="report-back" class="report-back-btn"><span aria-hidden="true">←</span> Back to register</button>
+          <h2 id="report-heading">Report a defect</h2>
+          <p class="note">New observations start with Open status.</p>
+        </div>
         <p id="form-error" class="form-error{{if not .Error}} is-hidden{{end}}" role="alert">{{.Error}}</p>
         <form id="report-form" method="post" action="/defects">
           <input type="hidden" name="csrf_token" value="{{.CSRF}}">
@@ -110,7 +71,10 @@
             </div>
             <div class="field">
               <label for="assignee">Assignee <span class="label-optional">(optional)</span></label>
-              <input id="assignee" name="assignee" value="{{.Values.Assignee}}" maxlength="100" placeholder="e.g. J. Rivera (Electrical)">
+              <select id="assignee" name="assignee" data-initial-value="{{.Values.Assignee}}">
+                <option value="">Unassigned</option>
+                {{if .Values.Assignee}}<option value="{{.Values.Assignee}}" selected>{{.Values.Assignee}}</option>{{end}}
+              </select>
             </div>
             <div class="field">
               <label for="due_date">Due date <span class="label-optional">(optional)</span></label>
@@ -123,7 +87,7 @@
             <div class="field field-full">
               <div class="report-photos-header">
                 <span class="field-label">Attach site photos <span class="label-optional">(optional)</span></span>
-                <span class="note">JPEG, PNG, or WebP · up to 20 MiB each</span>
+                <span class="note">JPEG, PNG, or WebP · max 20 MB each</span>
               </div>
               <label for="report-photo-input" id="report-photo-dropzone" class="photo-dropzone report-photo-dropzone">
                 <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -134,156 +98,170 @@
                 <span class="photo-dropzone-text">Drop site photos here or click to browse</span>
                 <input type="file" id="report-photo-input" name="photos" accept="image/jpeg,image/png,image/webp" multiple class="photo-input-hidden">
               </label>
+              <div class="photo-capture-actions">
+                <label for="report-camera-input" class="button-secondary camera-capture-btn">
+                  <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                    <circle cx="12" cy="13" r="4"></circle>
+                  </svg>
+                  <span>Take photo</span>
+                  <input type="file" id="report-camera-input" accept="image/jpeg,image/png,image/webp" capture="environment" class="photo-input-hidden">
+                </label>
+              </div>
               <div id="report-photo-previews" class="preview-grid" aria-live="polite"></div>
             </div>
           </div>
           <div class="form-actions">
+            <button type="button" id="report-cancel" class="button-secondary">Cancel</button>
             <button id="report-submit" class="button" type="submit">Save defect <span aria-hidden="true">→</span></button>
           </div>
         </form>
       </section>
+      {{end}}
 
-      <div id="status-banner" class="status-banner is-hidden" role="status" aria-live="polite"></div>
+      <div id="register-content" class="register-content"{{if .Error}} hidden{{end}}>
+        <section class="overview-stats register-stats" aria-label="Defect summary" data-summary-strip>
+          <div class="stat-card" data-tone="total">
+            <span>Total defects</span>
+            <strong id="stat-total" data-summary-total>—</strong>
+          </div>
+          <div class="stat-card" data-tone="open">
+            <span>Open</span>
+            <strong id="stat-open" data-summary-open>—</strong>
+          </div>
+          <div class="stat-card" data-tone="progress">
+            <span>In progress</span>
+            <strong id="stat-in-progress" data-summary-in-progress>—</strong>
+          </div>
+          <div class="stat-card" data-tone="review">
+            <span>Ready for review</span>
+            <strong id="stat-ready-for-review" data-summary-ready-for-review>—</strong>
+          </div>
+          <div class="stat-card" data-tone="resolved">
+            <span>Resolved</span>
+            <strong id="stat-resolved" data-summary-resolved>—</strong>
+          </div>
+          <div class="stat-card" data-tone="high" data-summary-high-open-card>
+            <span>High open</span>
+            <strong id="stat-high-open" data-summary-high-open>—</strong>
+          </div>
+          <div class="stat-card" data-tone="overdue" data-summary-overdue-card>
+            <span>Overdue</span>
+            <strong id="stat-overdue" data-summary-overdue>—</strong>
+          </div>
+        </section>
 
-      <div class="register-toolbar" aria-label="Status quick filters and view switcher">
-        <div class="status-tabs" role="group" aria-label="Filter by status">
-          <button type="button" class="status-tab is-active" data-status-filter="">All</button>
-          <button type="button" class="status-tab" data-status-filter="Open">Open</button>
-          <button type="button" class="status-tab" data-status-filter="In progress">In progress</button>
-          <button type="button" class="status-tab" data-status-filter="Resolved">Resolved</button>
+        <div class="register-toolbar" aria-label="Status quick filters">
+          <div class="status-tabs" role="group" aria-label="Filter by status">
+            <button type="button" class="status-tab is-active" data-status-filter="">All</button>
+            <button type="button" class="status-tab" data-status-filter="Open">Open</button>
+            <button type="button" class="status-tab" data-status-filter="In progress">In progress</button>
+            <button type="button" class="status-tab" data-status-filter="Ready for review">Ready for review</button>
+            <button type="button" class="status-tab" data-status-filter="Resolved">Resolved</button>
+          </div>
         </div>
-        <div class="view-switcher" role="group" aria-label="Switch layout view">
-          <button type="button" id="view-table" class="view-btn is-active" aria-pressed="true">Table</button>
-          <button type="button" id="view-board" class="view-btn" aria-pressed="false">Board</button>
+
+        <section class="filter-bar" aria-label="Filter defects">
+          <form id="filter-form" class="filter-grid">
+            <input type="hidden" id="filter-status" name="status" value="">
+            <div class="field filter-search">
+              <label for="filter-q">Search</label>
+              <input id="filter-q" name="q" type="search" maxlength="160" placeholder="Search title, location, assignee, or description">
+            </div>
+            <div class="field">
+              <label for="filter-priority">Priority</label>
+              <select id="filter-priority" name="priority">
+                <option value="">All</option>
+                <option value="Low">Low</option>
+                <option value="Medium">Medium</option>
+                <option value="High">High</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-category">Category</label>
+              <select id="filter-category" name="category">
+                <option value="">All trades</option>
+                <option value="General">General</option>
+                <option value="Structural">Structural</option>
+                <option value="Electrical">Electrical</option>
+                <option value="Plumbing">Plumbing</option>
+                <option value="HVAC">HVAC</option>
+                <option value="Finishing">Finishing</option>
+                <option value="Safety">Safety</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="filter-location">Location</label>
+              <select id="filter-location" name="location">
+                <option value="">All locations</option>
+              </select>
+            </div>
+            <div class="filter-toggle">
+              <label class="checkbox-label" for="filter-overdue">
+                <input id="filter-overdue" name="overdue" type="checkbox" value="true">
+                <span>Overdue only</span>
+              </label>
+              <button type="button" id="filter-assigned-me" class="assigned-me-btn" aria-pressed="false">Assigned to me</button>
+            </div>
+            <div class="filter-actions">
+              <button id="filter-clear" class="button-secondary" type="button">Clear</button>
+            </div>
+          </form>
+        </section>
+
+        <p id="register-note" class="note">Latest 200 observations · Saved to this installation.</p>
+
+        <div id="table-view">
+          <div class="table-container">
+            <table>
+              <caption class="sr-only">Recorded site defects</caption>
+              <thead>
+                <tr>
+                  <th scope="col">Reference</th>
+                  <th scope="col">Observation</th>
+                  <th scope="col">Trade</th>
+                  <th scope="col">Location</th>
+                  <th scope="col">Assignee</th>
+                  <th scope="col">Due date</th>
+                  <th scope="col">Priority</th>
+                  <th scope="col">Status</th>
+                  <th scope="col" class="col-actions">Actions</th>
+                </tr>
+              </thead>
+              <tbody id="defects-tbody">
+                {{range .Defects}}
+                <tr id="defect-{{.ID}}" data-defect-id="{{.ID}}">
+                  <td class="reference">#{{printf "%03d" .ID}}</td>
+                  <td class="cell-observation">
+                    <b class="obs-title">{{.Title}}</b>
+                    {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
+                    {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
+                  </td>
+                  <td><span class="category-tag" data-category="{{.Category}}">{{if .Category}}{{.Category}}{{else}}General{{end}}</span></td>
+                  <td class="cell-location">{{.Location}}</td>
+                  <td class="cell-assignee">{{if .Assignee}}{{.Assignee}}{{else}}<span class="muted-hint">—</span>{{end}}</td>
+                  <td class="cell-due">
+                    {{if .DueDate}}
+                    <span class="due-date">{{.DueDate}}</span>
+                    {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
+                    {{else}}
+                    <span class="muted-hint">—</span>
+                    {{end}}
+                  </td>
+                  <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
+                  <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
+                  <td class="cell-actions"><span class="muted-hint">—</span></td>
+                </tr>
+                {{else}}
+                <tr>
+                  <td colspan="9" class="empty-cell">{{if .IsInspector}}No defects yet. Select Report defect to add your first observation.{{else}}No defects recorded yet.{{end}}</td>
+                </tr>
+                {{end}}
+              </tbody>
+            </table>
+          </div>
         </div>
       </div>
-
-      <section class="filter-bar" aria-label="Filter defects">
-        <form id="filter-form" class="filter-grid">
-          <div class="field filter-search">
-            <label for="filter-q">Search</label>
-            <input id="filter-q" name="q" type="search" maxlength="160" placeholder="Search title, location, assignee, or description">
-          </div>
-          <div class="field">
-            <label for="filter-status">Status</label>
-            <select id="filter-status" name="status">
-              <option value="">All</option>
-              <option value="Open">Open</option>
-              <option value="In progress">In progress</option>
-              <option value="Resolved">Resolved</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="filter-priority">Priority</label>
-            <select id="filter-priority" name="priority">
-              <option value="">All</option>
-              <option value="Low">Low</option>
-              <option value="Medium">Medium</option>
-              <option value="High">High</option>
-            </select>
-          </div>
-          <div class="field">
-            <label for="filter-category">Category</label>
-            <select id="filter-category" name="category">
-              <option value="">All trades</option>
-              <option value="General">General</option>
-              <option value="Structural">Structural</option>
-              <option value="Electrical">Electrical</option>
-              <option value="Plumbing">Plumbing</option>
-              <option value="HVAC">HVAC</option>
-              <option value="Finishing">Finishing</option>
-              <option value="Safety">Safety</option>
-            </select>
-          </div>
-          <div class="filter-toggle">
-            <label class="checkbox-label" for="filter-overdue">
-              <input id="filter-overdue" name="overdue" type="checkbox" value="true">
-              <span>Overdue only</span>
-            </label>
-          </div>
-          <div class="filter-actions">
-            <button id="filter-clear" class="button-secondary" type="button">Clear</button>
-            <a id="export-csv" class="button-secondary" href="/api/defects/export.csv" download="siteinspect-defects.csv">Export CSV</a>
-          </div>
-        </form>
-      </section>
-
-      <p id="register-note" class="note">Latest 200 observations · Saved to this installation.</p>
-
-      <div id="table-view">
-        <div class="table-container">
-          <table>
-            <caption class="sr-only">Recorded site defects</caption>
-            <thead>
-              <tr>
-                <th scope="col">Reference</th>
-                <th scope="col">Observation</th>
-                <th scope="col">Trade</th>
-                <th scope="col">Location</th>
-                <th scope="col">Assignee</th>
-                <th scope="col">Due date</th>
-                <th scope="col">Priority</th>
-                <th scope="col">Status</th>
-                <th scope="col" class="col-actions">Actions</th>
-              </tr>
-            </thead>
-            <tbody id="defects-tbody">
-              {{range .Defects}}
-              <tr id="defect-{{.ID}}" data-defect-id="{{.ID}}">
-                <td class="reference">#{{printf "%03d" .ID}}</td>
-                <td class="cell-observation">
-                  <b class="obs-title">{{.Title}}</b>
-                  {{if .Description}}<p class="obs-desc">{{.Description}}</p>{{end}}
-                  {{if gt .PhotoCount 0}}<span class="photo-pill">{{.PhotoCount}} {{if eq .PhotoCount 1}}photo{{else}}photos{{end}}</span>{{end}}
-                </td>
-                <td><span class="category-tag" data-category="{{.Category}}">{{if .Category}}{{.Category}}{{else}}General{{end}}</span></td>
-                <td class="cell-location">{{.Location}}</td>
-                <td class="cell-assignee">{{if .Assignee}}{{.Assignee}}{{else}}<span class="muted-hint">—</span>{{end}}</td>
-                <td class="cell-due">
-                  {{if .DueDate}}
-                  <span class="due-date">{{.DueDate}}</span>
-                  {{if .Overdue}}<span class="overdue-pill">Overdue</span>{{end}}
-                  {{else}}
-                  <span class="muted-hint">—</span>
-                  {{end}}
-                </td>
-                <td><span class="badge" data-priority="{{.Priority}}">{{.Priority}}</span></td>
-                <td><span class="status-badge" data-status="{{.Status}}">{{.Status}}</span></td>
-                <td class="cell-actions"><span class="muted-hint">—</span></td>
-              </tr>
-              {{else}}
-              <tr>
-                <td colspan="9" class="empty-cell">No defects yet. Report your first observation above.</td>
-              </tr>
-              {{end}}
-            </tbody>
-          </table>
-        </div>
-      </div>
-
-      <section id="board-view" class="kanban-board" hidden aria-label="Defect status board">
-        <div class="kanban-col" data-status="Open">
-          <div class="kanban-col-head">
-            <h2>Open</h2>
-            <span class="kanban-count" id="board-count-open">0</span>
-          </div>
-          <div class="kanban-cards" id="board-col-open"></div>
-        </div>
-        <div class="kanban-col" data-status="In progress">
-          <div class="kanban-col-head">
-            <h2>In progress</h2>
-            <span class="kanban-count" id="board-count-progress">0</span>
-          </div>
-          <div class="kanban-cards" id="board-col-progress"></div>
-        </div>
-        <div class="kanban-col" data-status="Resolved">
-          <div class="kanban-col-head">
-            <h2>Resolved</h2>
-            <span class="kanban-count" id="board-count-resolved">0</span>
-          </div>
-          <div class="kanban-cards" id="board-col-resolved"></div>
-        </div>
-      </section>
     </main>
 
     <dialog id="edit-dialog" class="modal modal-wide" aria-labelledby="edit-dialog-title">
@@ -298,6 +276,22 @@
           </div>
           <button id="edit-close" class="icon-button" type="button" aria-label="Close defect details dialog">×</button>
         </div>
+
+        <section id="modal-role-actions" class="role-action-bar is-hidden" aria-label="Workflow actions">
+          <div class="role-action-header">
+            <span id="role-action-status" class="status-badge" data-status="Open">Open</span>
+            <p id="role-action-hint" class="role-action-hint"></p>
+          </div>
+          <div class="role-action-controls">
+            <input id="role-action-note" type="text" maxlength="500" placeholder="Optional note (e.g. fix summary or review comment)" aria-label="Optional status transition note">
+            <div class="role-action-buttons">
+              <button type="button" id="action-start-work" class="button is-hidden">Start work</button>
+              <button type="button" id="action-submit-review" class="button button-review is-hidden">Submit fix for review</button>
+              <button type="button" id="action-verify-resolve" class="button button-success is-hidden">Verify &amp; Resolve</button>
+              <button type="button" id="action-reopen-reject" class="button-secondary fp-btn-danger-outline is-hidden">Reopen / Reject</button>
+            </div>
+          </div>
+        </section>
 
         <p id="edit-error" class="form-error is-hidden" role="alert"></p>
         <form id="edit-form" class="modal-form">
@@ -337,6 +331,7 @@
               <select id="edit-status" name="status" required>
                 <option value="Open">Open</option>
                 <option value="In progress">In progress</option>
+                <option value="Ready for review">Ready for review</option>
                 <option value="Resolved">Resolved</option>
               </select>
             </div>
@@ -344,7 +339,9 @@
           <div class="modal-row">
             <div class="field">
               <label for="edit-assignee">Assignee <span class="label-optional">(optional)</span></label>
-              <input id="edit-assignee" name="assignee" maxlength="100" placeholder="e.g. J. Rivera (Electrical)">
+              <select id="edit-assignee" name="assignee">
+                <option value="">Unassigned</option>
+              </select>
             </div>
             <div class="field">
               <label for="edit-due-date">Due date <span class="label-optional">(optional)</span></label>
@@ -357,16 +354,17 @@
           </div>
           <div class="modal-footer">
             <button id="edit-cancel" class="button-secondary" type="button">Close</button>
-            <button id="edit-save" class="button" type="submit">Save changes</button>
+            {{if .IsInspector}}<button id="edit-save" class="button" type="submit">Save changes</button>{{end}}
           </div>
         </form>
 
         <section class="modal-section" aria-labelledby="photos-heading">
           <div class="modal-section-header">
             <h3 id="photos-heading">Site photos <span id="photos-count" class="section-count">0</span></h3>
-            <span class="note">JPEG, PNG, or WebP · max 5 MB</span>
+            <span class="note">JPEG, PNG, or WebP · max 20 MB</span>
           </div>
           <p id="photos-error" class="form-error is-hidden" role="alert"></p>
+          {{if not .IsViewer}}
           <form id="photo-upload-form" class="photo-upload-bar">
             <label for="photo-input" id="photo-dropzone" class="photo-dropzone">
               <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -374,74 +372,49 @@
                 <polyline points="17 8 12 3 7 8"></polyline>
                 <line x1="12" y1="3" x2="12" y2="15"></line>
               </svg>
-              <span class="photo-dropzone-text">Drop site photos here or click to browse</span>
+              <span class="photo-dropzone-text">{{if .IsContractor}}Drop fix photos here or click to browse{{else}}Drop site photos here or click to browse{{end}}</span>
               <span id="photo-selected-name" class="photo-selected-name"></span>
               <input id="photo-input" class="photo-input-hidden" name="photo" type="file" accept="image/jpeg,image/png,image/webp" multiple>
             </label>
-            <button id="photo-upload-btn" class="button-secondary" type="submit">Upload photos</button>
+            <div class="photo-upload-actions">
+              <label for="edit-camera-input" id="edit-camera-label" class="button-secondary camera-capture-btn">
+                <svg class="nav-icon" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M23 19a2 2 0 0 1-2 2H3a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h4l2-3h6l2 3h4a2 2 0 0 1 2 2z"></path>
+                  <circle cx="12" cy="13" r="4"></circle>
+                </svg>
+                <span>Take photo</span>
+                <input type="file" id="edit-camera-input" accept="image/jpeg,image/png,image/webp" capture="environment" class="photo-input-hidden">
+              </label>
+              <button id="photo-upload-btn" class="button-secondary" type="submit">{{if .IsContractor}}Upload fix photo{{else}}Upload photos{{end}}</button>
+            </div>
           </form>
+          {{end}}
           <div id="photos-gallery" class="photos-gallery photo-grid"></div>
         </section>
 
-        <section id="ai-section" class="modal-section" aria-labelledby="ai-heading">
+        <section id="floor-plan-pin-section" class="modal-section" aria-labelledby="floor-plan-pin-heading">
           <div class="modal-section-header">
-            <h3 id="ai-heading">AI Crack Detection &amp; Suggestions</h3>
-            <span id="ai-engine-badge" class="ai-engine-badge" hidden></span>
+            <h3 id="floor-plan-pin-heading">Floor plan pin</h3>
           </div>
-          <p id="ai-error" class="form-error is-hidden" role="alert"></p>
-          <div class="ai-controls">
-            <label for="ai-photo-select" class="sr-only">Photo to analyze</label>
-            <select id="ai-photo-select" class="ai-photo-select" aria-label="Photo to analyze">
-              <option value="0">Text only (no photos)</option>
-            </select>
-            <button type="button" id="ai-analyze-btn" class="button">Analyze for Cracks &amp; Suggestions</button>
+          <p id="pin-card-error" class="form-error is-hidden" role="alert"></p>
+          <div id="pin-card-unpinned" class="pin-card-unpinned">
+            <p class="note">This defect is not pinned to a floor plan yet.</p>
+            {{if .IsInspector}}<a id="pin-on-plan-link" class="button-secondary" href="/floor-plans">Pin on floor plan →</a>{{end}}
           </div>
-          <p id="ai-empty" class="modal-empty ai-empty">Run AI crack detection on an attached site photo or defect description for severity scoring, trade/priority suggestions, and remediation steps.</p>
-          <div id="ai-results" class="ai-card" hidden>
-            <div class="ai-status-row">
-              <div class="ai-badges">
-                <span id="ai-crack-badge" class="ai-badge" data-detected="false"></span>
-                <span id="ai-severity-badge" class="ai-badge" data-severity="None"></span>
-              </div>
-              <div class="ai-metrics">
-                <span class="ai-metric">
-                  <span class="ai-metric-label">Pattern</span>
-                  <strong id="ai-pattern">—</strong>
-                </span>
-                <span class="ai-metric">
-                  <span class="ai-metric-label">Coverage</span>
-                  <strong id="ai-coverage">0.0%</strong>
-                </span>
-              </div>
-              <div class="ai-confidence">
-                <div class="ai-confidence-head">
-                  <span class="ai-metric-label">Confidence</span>
-                  <span id="ai-confidence-label" class="ai-confidence-label">0%</span>
-                </div>
-                <progress id="ai-confidence-bar" class="ai-confidence-bar" value="0" max="100"></progress>
-              </div>
+          <div id="pin-card-pinned" class="pin-card-pinned is-hidden">
+            <div class="pin-mini-preview-wrap">
+              <img id="pin-mini-preview-img" class="pin-mini-preview-img" alt="Floor plan preview">
+              <span id="pin-mini-dot" class="pin-mini-dot" aria-hidden="true"></span>
             </div>
-            <div id="ai-safety-alert" class="ai-safety-alert" role="alert" hidden></div>
-            <p id="ai-summary" class="ai-summary"></p>
-            <div class="ai-suggestions-bar">
-              <div class="ai-suggestions-meta">
-                <span class="ai-suggestion-item">
-                  <span class="ai-metric-label">Suggested trade</span>
-                  <span id="ai-suggested-category" class="category-tag" data-category="General">General</span>
-                </span>
-                <span class="ai-suggestion-item">
-                  <span class="ai-metric-label">Suggested priority</span>
-                  <span id="ai-suggested-priority" class="badge" data-priority="Medium">Medium</span>
-                </span>
+            <div class="pin-card-details">
+              <div class="pin-card-plan-info">
+                <strong id="pin-card-plan-name">Floor plan</strong>
+                <span id="pin-card-plan-level" class="note"></span>
               </div>
-              <button type="button" id="ai-apply-btn" class="button-secondary">Apply Suggestions</button>
-            </div>
-            <div class="ai-remediation">
-              <div class="ai-remediation-header">
-                <span class="ai-metric-label">Remediation checklist</span>
-                <button type="button" id="ai-save-note-btn" class="button-secondary">Save AI Report to Notes</button>
+              <div class="pin-card-actions">
+                <a id="view-on-plan-link" class="button-secondary" href="/floor-plans">View on floor plan →</a>
+                {{if .IsInspector}}<button type="button" id="unpin-defect-btn" class="button-secondary fp-btn-danger-outline">Unpin</button>{{end}}
               </div>
-              <ul id="ai-recommendations" class="ai-recommendations"></ul>
             </div>
           </div>
         </section>
@@ -452,11 +425,12 @@
           </div>
           <p id="notes-error" class="form-error is-hidden" role="alert"></p>
           <ol id="notes-timeline" class="notes-timeline notes-list"></ol>
+          {{if not .IsViewer}}
           <form id="note-form" class="note-form">
             <div class="modal-row">
               <div class="field">
-                <label for="note-author">Author <span class="label-optional">(optional)</span></label>
-                <input id="note-author" name="author" maxlength="80" placeholder="Inspector">
+                <label for="note-author">Author</label>
+                <input id="note-author" name="author" maxlength="80" value="{{.User.DisplayName}}" placeholder="Inspector" {{if .IsContractor}}readonly{{end}}>
               </div>
               <div class="field note-body-field">
                 <label for="note-body">Add field note</label>
@@ -467,6 +441,7 @@
               <button id="note-submit" class="button-secondary" type="submit">Add note</button>
             </div>
           </form>
+          {{end}}
         </section>
       </div>
     </dialog>
@@ -492,15 +467,12 @@
 
     <dialog id="lightbox-dialog" class="modal lightbox-modal" aria-label="Site photo preview">
       <div class="lightbox-card">
-        <button type="button" id="lightbox-close" class="icon-button lightbox-close" aria-label="Close preview">✕</button>
+        <button type="button" id="lightbox-close" class="icon-button lightbox-close" aria-label="Close preview">×</button>
         <img id="lightbox-img" class="lightbox-img" alt="">
         <p id="lightbox-caption" class="lightbox-caption"></p>
       </div>
     </dialog>
 
-    <footer class="wrap">
-      SiteInspect
-    </footer>
-    <div id="toast-region" class="toast-region" aria-live="polite" aria-atomic="true"></div>
+{{template "app_shell_end" .}}
   </body>
 </html>

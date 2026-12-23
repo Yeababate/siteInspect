@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#6100fe">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="csrf-token" content="{{.CSRF}}">
+    <title>Floor plans — SiteInspect</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/auth.js" defer></script>
+    <script src="/static/js/floor_plans.js" defer></script>
+  </head>
+  <body class="has-app-shell" data-user-role="{{.User.Role}}" data-user-name="{{.User.DisplayName}}" data-user-username="{{.User.Username}}">
+{{template "app_shell_start" .}}
+
+    <main class="wrap fp-page">
+      <div class="register-heading fp-page-heading">
+        <div>
+          <h1>Floor plans</h1>
+          <p class="intro">Upload architectural drawings (PDF or image) and pin site defects directly to their exact locations.</p>
+        </div>
+        {{if .IsInspector}}<button type="button" id="fp-toggle-upload" class="button" aria-expanded="false" aria-controls="fp-upload-panel"><span aria-hidden="true">+</span> Upload floor plan</button>{{end}}
+      </div>
+
+      {{if .IsInspector}}
+      <section id="fp-upload-panel" class="report report-panel fp-upload-panel is-collapsed" aria-labelledby="fp-upload-heading">
+        <div class="fp-upload-header">
+          <div>
+            <h2 id="fp-upload-heading">Upload a floor plan</h2>
+            <p class="note">Supports PDF (page 1 rendered automatically), PNG, JPEG, or WebP.</p>
+          </div>
+          <button type="button" id="fp-upload-close" class="icon-button" aria-label="Close upload form">×</button>
+        </div>
+        <p id="fp-upload-error" class="form-error is-hidden" role="alert"></p>
+        <form id="fp-upload-form">
+          <div class="form-grid">
+            <div class="field">
+              <label for="fp-name">Plan name</label>
+              <input id="fp-name" name="name" maxlength="120" placeholder="e.g. Level 02 Structural Plan" required>
+            </div>
+            <div class="field">
+              <label for="fp-level">Level / Zone <span class="label-optional">(optional)</span></label>
+              <input id="fp-level" name="level" maxlength="80" placeholder="e.g. Level 02, East Wing">
+            </div>
+            <div class="field field-full">
+              <div class="report-photos-header">
+                <span class="field-label">Drawing file</span>
+                <span class="note">PDF, PNG, JPEG, or WebP</span>
+              </div>
+              <label for="fp-file-input" id="fp-dropzone" class="photo-dropzone fp-dropzone">
+                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                  <polyline points="17 8 12 3 7 8"></polyline>
+                  <line x1="12" y1="3" x2="12" y2="15"></line>
+                </svg>
+                <span class="photo-dropzone-text">Drop a PDF or image floor plan here, or click to browse</span>
+                <span id="fp-file-selected" class="photo-selected-name"></span>
+                <input type="file" id="fp-file-input" name="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/webp" class="photo-input-hidden" required>
+              </label>
+            </div>
+          </div>
+          <div class="form-actions fp-upload-actions">
+            <span id="fp-upload-status" class="note fp-upload-status is-hidden" role="status" aria-live="polite"></span>
+            <button id="fp-upload-submit" class="button" type="submit">Upload floor plan</button>
+          </div>
+        </form>
+      </section>
+      {{end}}
+
+      <div id="fp-mode-banner" class="fp-mode-banner is-hidden" role="status" aria-live="polite">
+        <div class="fp-mode-banner-copy">
+          <span class="fp-mode-dot" aria-hidden="true"></span>
+          <span id="fp-mode-banner-text">Click anywhere on the floor plan to place the pin.</span>
+        </div>
+        <button type="button" id="fp-mode-cancel" class="button-secondary fp-mode-cancel">Cancel</button>
+      </div>
+
+      <div class="fp-workspace">
+        <aside class="fp-sidebar" aria-label="Uploaded floor plans">
+          <div class="fp-sidebar-header">
+            <h2>Plans <span id="fp-plans-count" class="section-count">0</span></h2>
+          </div>
+          <div class="fp-sidebar-header">
+            <label for="fp-plan-search" class="sr-only">Search floor plans or levels</label>
+            <input id="fp-plan-search" type="search" maxlength="120" placeholder="Search floor plans or levels…" aria-label="Search floor plans or levels" autocomplete="off">
+          </div>
+          <div id="fp-plan-list" class="fp-plan-list" role="list">
+            <p class="modal-empty fp-list-empty">Loading floor plans…</p>
+          </div>
+        </aside>
+
+        <section class="fp-viewer-column" aria-label="Interactive floor plan viewer">
+          <div class="fp-toolbar" role="toolbar" aria-label="Floor plan controls">
+            <div class="fp-toolbar-group fp-zoom-controls" role="group" aria-label="Zoom controls">
+              <button type="button" id="fp-zoom-out" class="fp-tool-btn" aria-label="Zoom out" title="Zoom out">−</button>
+              <span id="fp-zoom-level" class="fp-zoom-level" aria-live="polite">100%</span>
+              <button type="button" id="fp-zoom-in" class="fp-tool-btn" aria-label="Zoom in" title="Zoom in">+</button>
+              <button type="button" id="fp-zoom-reset" class="fp-tool-btn fp-tool-btn-text" title="Reset view">Fit</button>
+            </div>
+
+            {{if .IsInspector}}
+            <div class="fp-toolbar-group fp-mode-controls" role="group" aria-label="Pin mode">
+              <button type="button" id="fp-pin-mode-btn" class="button-secondary fp-pin-mode-btn" aria-pressed="false">
+                <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 10c0 7-9 13-9 13s-9-6-9-13a9 9 0 0 1 18 0z"></path>
+                  <circle cx="12" cy="10" r="3"></circle>
+                </svg>
+                <span>Drop new defect pin</span>
+              </button>
+            </div>
+            {{end}}
+
+            <div class="fp-toolbar-group fp-filter-controls" role="group" aria-label="Filter pins">
+              <label for="fp-filter-status" class="sr-only">Filter pins by status</label>
+              <select id="fp-filter-status" class="fp-filter-select" aria-label="Filter pins by status">
+                <option value="">All statuses</option>
+                <option value="Open">Open</option>
+                <option value="In progress">In progress</option>
+                <option value="Ready for review">Ready for review</option>
+                <option value="Resolved">Resolved</option>
+              </select>
+
+              <label for="fp-filter-priority" class="sr-only">Filter pins by priority</label>
+              <select id="fp-filter-priority" class="fp-filter-select" aria-label="Filter pins by priority">
+                <option value="">All priorities</option>
+                <option value="High">High</option>
+                <option value="Medium">Medium</option>
+                <option value="Low">Low</option>
+              </select>
+
+              <label for="fp-filter-category" class="sr-only">Filter pins by category</label>
+              <select id="fp-filter-category" class="fp-filter-select" aria-label="Filter pins by category">
+                <option value="">All trades</option>
+                <option value="General">General</option>
+                <option value="Structural">Structural</option>
+                <option value="Electrical">Electrical</option>
+                <option value="Plumbing">Plumbing</option>
+                <option value="HVAC">HVAC</option>
+                <option value="Finishing">Finishing</option>
+                <option value="Safety">Safety</option>
+              </select>
+            </div>
+          </div>
+
+          <div class="fp-stage-layout">
+            <div id="fp-canvas-viewport" class="fp-canvas-viewport" tabindex="0" aria-label="Floor plan canvas. Scroll to zoom, drag to pan.">
+              <div id="fp-canvas-empty" class="fp-canvas-empty">
+                <div class="fp-empty-icon" aria-hidden="true">
+                  <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                    <rect x="3" y="3" width="18" height="18" rx="2"></rect>
+                    <path d="M3 9h18"></path>
+                    <path d="M9 21V9"></path>
+                    <circle cx="15" cy="15" r="2"></circle>
+                  </svg>
+                </div>
+                <h3>No floor plan selected</h3>
+                <p>{{if .IsInspector}}Upload a PDF or image drawing to start pinning site defects visually.{{else}}Select a floor plan from the sidebar to inspect pinned site defects.{{end}}</p>
+                {{if .IsInspector}}<button type="button" id="fp-empty-upload-btn" class="button"><span aria-hidden="true">+</span> Upload floor plan</button>{{end}}
+              </div>
+
+              <div id="fp-canvas-stage" class="fp-canvas-stage is-hidden">
+                <div id="fp-image-wrapper" class="fp-image-wrapper">
+                  <img id="fp-plan-image" class="fp-plan-image" alt="Selected floor plan" draggable="false">
+                  <div id="fp-pins-layer" class="fp-pins-layer" aria-label="Defect pins"></div>
+                </div>
+              </div>
+
+              <div id="fp-canvas-meta" class="fp-canvas-meta is-hidden">
+                <span id="fp-active-plan-name" class="fp-active-plan-name"></span>
+                <span id="fp-active-plan-stats" class="fp-active-plan-stats"></span>
+              </div>
+            </div>
+
+            <aside id="fp-inspector" class="fp-inspector is-hidden" aria-label="Selected defect inspector">
+              <div class="fp-inspector-header">
+                <div class="fp-inspector-ref-row">
+                  <span id="fp-inspector-ref" class="reference"></span>
+                  <span id="fp-inspector-overdue" class="overdue-pill is-hidden">Overdue</span>
+                </div>
+                <button type="button" id="fp-inspector-close" class="icon-button" aria-label="Close defect inspector">×</button>
+              </div>
+
+              <h3 id="fp-inspector-title" class="fp-inspector-title"></h3>
+
+              <div class="fp-inspector-badges">
+                <span id="fp-inspector-status" class="status-badge" data-status="Open">Open</span>
+                <span id="fp-inspector-priority" class="badge" data-priority="Medium">Medium</span>
+                <span id="fp-inspector-category" class="category-tag" data-category="General">General</span>
+              </div>
+
+              <dl class="fp-inspector-meta">
+                <div class="fp-inspector-meta-row">
+                  <dt>Location</dt>
+                  <dd id="fp-inspector-location">—</dd>
+                </div>
+                <div class="fp-inspector-meta-row">
+                  <dt>Assignee</dt>
+                  <dd id="fp-inspector-assignee">—</dd>
+                </div>
+                <div class="fp-inspector-meta-row">
+                  <dt>Due date</dt>
+                  <dd id="fp-inspector-due">—</dd>
+                </div>
+              </dl>
+
+              <p id="fp-inspector-desc" class="fp-inspector-desc is-hidden"></p>
+
+              <div id="fp-inspector-photo-wrap" class="fp-inspector-photo-wrap is-hidden">
+                <img id="fp-inspector-photo" class="fp-inspector-photo" alt="Attached site photo">
+              </div>
+
+              <div id="fp-inspector-role-actions" class="role-action-bar fp-role-action-bar is-hidden" aria-label="Workflow status actions">
+                <button type="button" id="fp-action-start-work" class="button is-hidden">Start work</button>
+                <button type="button" id="fp-action-submit-review" class="button button-review is-hidden">Submit fix for review</button>
+                <button type="button" id="fp-action-verify-resolve" class="button button-success is-hidden">Verify &amp; Resolve</button>
+                <button type="button" id="fp-action-reopen-reject" class="button-secondary fp-btn-danger-outline is-hidden">Reopen / Reject</button>
+              </div>
+
+              {{if .IsInspector}}
+              <div class="fp-inspector-actions">
+                <button type="button" id="fp-inspector-move" class="button-secondary">Move pin</button>
+                <button type="button" id="fp-inspector-unpin" class="button-secondary fp-btn-danger-outline">Unpin</button>
+              </div>
+              {{end}}
+              <a id="fp-inspector-register-link" class="button fp-inspector-register-link" href="/defects">Open in Defect register →</a>
+            </aside>
+          </div>
+        </section>
+      </div>
+    </main>
+
+    <dialog id="fp-create-dialog" class="modal modal-compact" aria-labelledby="fp-create-dialog-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <div>
+            <span id="fp-create-coords" class="reference"></span>
+            <h2 id="fp-create-dialog-title">Pin new defect</h2>
+          </div>
+          <button id="fp-create-close" class="icon-button" type="button" aria-label="Close new defect dialog">×</button>
+        </div>
+        <p id="fp-create-error" class="form-error is-hidden" role="alert"></p>
+        <form id="fp-create-form" class="modal-form">
+          <div class="field">
+            <label for="fp-create-title">Observation</label>
+            <input id="fp-create-title" name="title" maxlength="160" placeholder="e.g. Exposed conduit near door" required>
+          </div>
+          <div class="field">
+            <label for="fp-create-location">Location</label>
+            <input id="fp-create-location" name="location" maxlength="160" placeholder="e.g. Level 02, East Wing" required>
+          </div>
+          <div class="modal-row">
+            <div class="field">
+              <label for="fp-create-category">Category</label>
+              <select id="fp-create-category" name="category">
+                <option value="General">General</option>
+                <option value="Structural">Structural</option>
+                <option value="Electrical">Electrical</option>
+                <option value="Plumbing">Plumbing</option>
+                <option value="HVAC">HVAC</option>
+                <option value="Finishing">Finishing</option>
+                <option value="Safety">Safety</option>
+              </select>
+            </div>
+            <div class="field">
+              <label for="fp-create-priority">Priority</label>
+              <select id="fp-create-priority" name="priority">
+                <option value="Low">Low</option>
+                <option value="Medium" selected>Medium</option>
+                <option value="High">High</option>
+              </select>
+            </div>
+          </div>
+          <div class="field">
+            <label for="fp-create-assignee">Assignee <span class="label-optional">(optional)</span></label>
+            <select id="fp-create-assignee" name="assignee">
+              <option value="">Unassigned</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="fp-create-description">Description <span class="label-optional">(optional)</span></label>
+            <textarea id="fp-create-description" name="description" rows="3" maxlength="1000" placeholder="Add field notes or remediation details"></textarea>
+          </div>
+          <div class="modal-footer">
+            <button id="fp-create-cancel" class="button-secondary" type="button">Cancel</button>
+            <button id="fp-create-submit" class="button" type="submit">Create &amp; pin defect</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+
+    <dialog id="fp-delete-dialog" class="modal modal-compact" aria-labelledby="fp-delete-dialog-title">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="fp-delete-dialog-title">Delete floor plan</h2>
+          <button id="fp-delete-close" class="icon-button" type="button" aria-label="Close delete dialog">×</button>
+        </div>
+        <p id="fp-delete-error" class="form-error is-hidden" role="alert"></p>
+        <p class="modal-copy">
+          Delete <strong id="fp-delete-target"></strong>? Pinned defects will remain in the defect register as unpinned observations.
+        </p>
+        <div class="modal-footer">
+          <button id="fp-delete-cancel" class="button-secondary" type="button">Cancel</button>
+          <button id="fp-delete-confirm" class="button button-danger" type="button">Delete floor plan</button>
+        </div>
+      </div>
+    </dialog>
+
+{{template "app_shell_end" .}}
+  </body>
+</html>

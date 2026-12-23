@@ -1,0 +1,249 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#6100fe">
+    <meta name="mobile-web-app-capable" content="yes">
+    <link rel="manifest" href="/manifest.webmanifest">
+    <meta name="csrf-token" content="{{.CSRF}}">
+    <title>SiteInspect — Total Control of Your Site</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/landing.js" defer></script>
+  </head>
+  <body class="landing-body sa-body">
+    <div class="sa-nav-wrap">
+      <header class="sa-navbar">
+        <a class="brand sa-brand" href="/" aria-label="SiteInspect home">
+          <img src="/static/img/logo.svg" alt="" width="30" height="30">
+          <span class="brand-name">SiteInspect</span>
+        </a>
+
+        <nav id="sa-nav-menu" class="sa-nav-links" aria-label="Landing navigation">
+          <a href="#overview-section">Overview</a>
+          <a href="#capabilities">Capabilities</a>
+          <a href="#roles">Roles</a>
+        </nav>
+
+        <div class="sa-nav-actions">
+          {{if .IsAuthenticated}}
+          <span class="sa-user-pill">{{.User.DisplayName}}</span>
+          <a class="sa-btn sa-btn-primary sa-btn-sm" href="/overview">Workspace</a>
+          {{else if .HasUsers}}
+          <a class="sa-btn sa-btn-primary sa-btn-sm" href="/login">Log in</a>
+          {{else}}
+          <a class="sa-btn sa-btn-ghost sa-btn-sm" href="/login">Log in</a>
+          <a class="sa-btn sa-btn-primary sa-btn-sm" href="/setup">Set up</a>
+          {{end}}
+          <button type="button" id="sa-nav-toggle" class="sa-nav-toggle" aria-label="Toggle menu" aria-expanded="false" aria-controls="sa-nav-menu">
+            <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true">
+              <line x1="4" y1="7" x2="20" y2="7"></line>
+              <line x1="4" y1="12" x2="20" y2="12"></line>
+              <line x1="4" y1="17" x2="20" y2="17"></line>
+            </svg>
+          </button>
+        </div>
+      </header>
+    </div>
+
+    <main class="sa-main">
+      <!-- Section 1: Full-Viewport Video Hero -->
+      <section class="sa-hero-video-holder">
+        <video class="sa-hero-video" autoplay muted loop playsinline poster="/static/img/hero-poster.avif" aria-hidden="true">
+          <source src="/static/video/hero.mp4" type="video/mp4">
+        </video>
+        <div class="sa-hero-overlay" aria-hidden="true"></div>
+        <div class="sa-container sa-hero-inner">
+          <div class="sa-hero-display">
+            <span class="sa-blink-dot" aria-hidden="true">
+              <span class="sa-dot-base"></span>
+              <span class="sa-dot-pulse"></span>
+            </span>
+            <h1 class="sa-display-heading">Total Control of Your Site</h1>
+          </div>
+          <div class="sa-divider" aria-hidden="true"></div>
+          <div class="sa-hero-bottom">
+            <div class="sa-hero-copy">
+              <p class="sa-hero-lead">Floor plans, defect registers, photo evidence, and team sign-off in one workspace.</p>
+              <div class="sa-hero-actions">
+                {{if .IsAuthenticated}}
+                <a class="sa-btn sa-btn-primary" href="/overview">Open workspace</a>
+                {{else if .HasUsers}}
+                <a class="sa-btn sa-btn-primary" href="/login">Log in</a>
+                {{else}}
+                <a class="sa-btn sa-btn-primary" href="/setup">Set up workspace</a>
+                {{end}}
+              </div>
+            </div>
+            <div class="sa-coords" aria-hidden="true">
+              <span class="sa-coord"><span data-coord-x>51.8652</span>°N</span>
+              <span class="sa-coord"><span data-coord-y>0.3915</span>°W</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 2: What We Do + 01-04 Tab Showcase -->
+      <section id="overview-section" class="sa-section sa-section-white">
+        <div class="sa-container">
+          <div class="sa-label">
+            <span class="sa-dot" aria-hidden="true"></span>
+            What we do
+          </div>
+          <h2 class="sa-editorial-h3">Floor plans, defects, photos, and sign-off — unified.</h2>
+
+          <div class="sa-tab-showcase" data-sa-tabs="outcomes">
+            <div class="sa-tab-visual">
+              <div class="sa-tab-panel is-active" data-tab-panel="0" role="tabpanel" id="sa-tab-panel-0" aria-labelledby="sa-tab-trigger-0">
+                <span class="sa-tab-panel-num">01</span>
+                <h3 class="sa-tab-panel-title">Pin on Floor Plans</h3>
+                <p class="sa-tab-panel-desc">Drop numbered markers directly onto uploaded PDF or image sheets.</p>
+              </div>
+              <div class="sa-tab-panel" data-tab-panel="1" role="tabpanel" id="sa-tab-panel-1" aria-labelledby="sa-tab-trigger-1" hidden>
+                <span class="sa-tab-panel-num">02</span>
+                <h3 class="sa-tab-panel-title">Track Every Defect</h3>
+                <p class="sa-tab-panel-desc">Filter issues live across table and kanban views by trade.</p>
+              </div>
+              <div class="sa-tab-panel" data-tab-panel="2" role="tabpanel" id="sa-tab-panel-2" aria-labelledby="sa-tab-trigger-2" hidden>
+                <span class="sa-tab-panel-num">03</span>
+                <h3 class="sa-tab-panel-title">Verify With Photos</h3>
+                <p class="sa-tab-panel-desc">Attach site photos and timestamped field notes before sign-off.</p>
+              </div>
+              <div class="sa-tab-panel" data-tab-panel="3" role="tabpanel" id="sa-tab-panel-3" aria-labelledby="sa-tab-trigger-3" hidden>
+                <span class="sa-tab-panel-num">04</span>
+                <h3 class="sa-tab-panel-title">Close Out &amp; Sign Off</h3>
+                <p class="sa-tab-panel-desc">Track verified resolutions and project progress at a glance.</p>
+              </div>
+            </div>
+
+            <div class="sa-tab-bar" role="tablist" aria-label="Inspection workflow">
+              <button type="button" id="sa-tab-trigger-0" class="sa-tab-trigger is-active" data-tab-trigger="0" role="tab" aria-selected="true" aria-controls="sa-tab-panel-0">
+                <span class="sa-tab-num">01</span>
+                <span class="sa-tab-title">Pin</span>
+                <span class="sa-tab-desc">Mark locations on drawings.</span>
+              </button>
+              <button type="button" id="sa-tab-trigger-1" class="sa-tab-trigger" data-tab-trigger="1" role="tab" aria-selected="false" aria-controls="sa-tab-panel-1">
+                <span class="sa-tab-num">02</span>
+                <span class="sa-tab-title">Track</span>
+                <span class="sa-tab-desc">Triage snags by trade.</span>
+              </button>
+              <button type="button" id="sa-tab-trigger-2" class="sa-tab-trigger" data-tab-trigger="2" role="tab" aria-selected="false" aria-controls="sa-tab-panel-2">
+                <span class="sa-tab-num">03</span>
+                <span class="sa-tab-title">Resolve</span>
+                <span class="sa-tab-desc">Verify fixes with photos.</span>
+              </button>
+              <button type="button" id="sa-tab-trigger-3" class="sa-tab-trigger" data-tab-trigger="3" role="tab" aria-selected="false" aria-controls="sa-tab-panel-3">
+                <span class="sa-tab-num">04</span>
+                <span class="sa-tab-title">Sign Off</span>
+                <span class="sa-tab-desc">Confirm verified resolutions.</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 3: Capabilities Indexed List -->
+      <section id="capabilities" class="sa-section sa-section-white sa-border-top">
+        <div class="sa-container sa-solutions-grid">
+          <div class="sa-solutions-intro">
+            <div class="sa-label">
+              <span class="sa-dot" aria-hidden="true"></span>
+              Capabilities
+            </div>
+            <p class="sa-solutions-copy">Precision defect tracking from first inspection to final sign-off.</p>
+            {{if .IsAuthenticated}}
+            <a class="sa-btn sa-btn-primary" href="/overview">Open workspace</a>
+            {{else if .HasUsers}}
+            <a class="sa-btn sa-btn-primary" href="/login">Log in</a>
+            {{else}}
+            <a class="sa-btn sa-btn-primary" href="/setup">Set up workspace</a>
+            {{end}}
+          </div>
+
+          <div class="sa-solutions-list">
+            <div class="sa-solution-row">
+              <span class="sa-solution-num">01</span>
+              <span class="sa-solution-title">Floor Plan Pinning</span>
+            </div>
+            <div class="sa-solution-row">
+              <span class="sa-solution-num">02</span>
+              <span class="sa-solution-title">Defect Register</span>
+            </div>
+            <div class="sa-solution-row">
+              <span class="sa-solution-num">03</span>
+              <span class="sa-solution-title">Photo Evidence</span>
+            </div>
+            <div class="sa-solution-row">
+              <span class="sa-solution-num">04</span>
+              <span class="sa-solution-title">Audit Notes &amp; History</span>
+            </div>
+            <div class="sa-solution-row">
+              <span class="sa-solution-num">05</span>
+              <span class="sa-solution-title">Multi-Project Teams</span>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- Section 4: Roles Strip -->
+      <section id="roles" class="sa-section sa-section-tint">
+        <div class="sa-container">
+          <div class="sa-label">
+            <span class="sa-dot" aria-hidden="true"></span>
+            Roles
+          </div>
+          <h2 class="sa-editorial-h2">Built for every role</h2>
+
+          <div class="sa-roles-grid">
+            <article class="sa-role-card">
+              <span class="user-role-badge" data-role="admin">admin</span>
+              <h3>Admins</h3>
+              <p>Manage workspace team members, roles, and access.</p>
+            </article>
+
+            <article class="sa-role-card">
+              <span class="user-role-badge" data-role="inspector">inspector</span>
+              <h3>Inspectors</h3>
+              <p>Pin defects, verify fixes, and manage projects.</p>
+            </article>
+
+            <article class="sa-role-card">
+              <span class="user-role-badge" data-role="contractor">contractor</span>
+              <h3>Contractors</h3>
+              <p>Track assigned items and upload fix photos.</p>
+            </article>
+
+            <article class="sa-role-card">
+              <span class="user-role-badge" data-role="viewer">viewer</span>
+              <h3>Viewers</h3>
+              <p>Follow live progress across plans and defects.</p>
+            </article>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- Section 5: Minimal Footer -->
+    <footer class="sa-footer-minimal">
+      <div class="sa-container sa-footer-minimal-inner">
+        <a class="brand sa-footer-brand" href="/" aria-label="SiteInspect home">
+          <img src="/static/img/logo.svg" alt="" width="22" height="22">
+          <span class="brand-name">SiteInspect</span>
+        </a>
+        <div class="sa-footer-minimal-right">
+          {{if .IsAuthenticated}}
+          <a class="sa-footer-minimal-link" href="/overview">Workspace</a>
+          {{else if .HasUsers}}
+          <a class="sa-footer-minimal-link" href="/login">Log in</a>
+          {{else}}
+          <a class="sa-footer-minimal-link" href="/setup">Set up</a>
+          {{end}}
+          <span class="sa-footer-sep" aria-hidden="true">·</span>
+          <span class="sa-footer-legal">&copy; 2026 SITEINSPECT</span>
+        </div>
+      </div>
+    </footer>
+  </body>
+</html>
