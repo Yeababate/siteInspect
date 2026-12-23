@@ -1,0 +1,15 @@
+.git
+.gitignore
+.env
+.env.*
+!.env.example
+bin/
+data/
+uploads/
+backups/
+*.db
+*.db-wal
+*.db-shm
+*.db-journal
+*.log
+.worktrees/

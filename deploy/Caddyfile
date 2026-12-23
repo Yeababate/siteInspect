@@ -1,0 +1,16 @@
+# SiteInspect Caddy reverse proxy configuration.
+# Requires SITE_DOMAIN to be set (for example: inspect.example.com).
+# Caddy obtains and renews TLS certificates automatically and preserves the
+# incoming Host header by default, which SiteInspect validates against SITE_ORIGIN.
+
+{$SITE_DOMAIN} {
+	encode zstd gzip
+
+	# Accommodate up to 25 MiB floor plans and 20 MiB defect photo uploads.
+	request_body {
+		max_size 30MB
+	}
+
+	# Docker Compose upstream; use 127.0.0.1:8080 for bare-metal systemd deployments.
+	reverse_proxy siteinspect:8080
+}
