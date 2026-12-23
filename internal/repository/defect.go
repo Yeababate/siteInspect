@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	_ "github.com/mattn/go-sqlite3"
 	"siteinspect/database"
@@ -21,21 +22,26 @@ var ErrNotFound = errors.New("defect not found")
 type DefectRepository interface {
 	List(ctx context.Context) ([]model.Defect, error)
 	ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error)
+	CountFiltered(ctx context.Context, filter model.DefectFilter) (int, error)
 	ListLocations(ctx context.Context) ([]string, error)
 	ListLocationsByProject(ctx context.Context, projectID int64) ([]string, error)
 	GetByID(ctx context.Context, id int) (model.Defect, error)
 	Summary(ctx context.Context) (model.Summary, error)
 	SummaryByProject(ctx context.Context, projectID int64) (model.Summary, error)
+	CountAssignedOpenByProject(ctx context.Context, projectID int64, assignees []string) (int, error)
+	CategoryBreakdownByProject(ctx context.Context, projectID int64) ([]model.CategoryBreakdown, error)
 	Create(ctx context.Context, d model.Defect) (int64, error)
 	Update(ctx context.Context, id int, u model.DefectUpdate) (model.Defect, error)
 	Delete(ctx context.Context, id int) error
 
 	ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error)
+	ListPhotosByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Photo, error)
 	GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)
 	CreatePhoto(ctx context.Context, p model.Photo) (model.Photo, error)
 	DeletePhoto(ctx context.Context, defectID, photoID int) (model.Photo, error)
 
 	ListNotes(ctx context.Context, defectID int) ([]model.Note, error)
+	ListNotesByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Note, error)
 	CreateNote(ctx context.Context, n model.Note) (model.Note, error)
 
 	ListFloorPlans(ctx context.Context) ([]model.FloorPlan, error)
@@ -75,7 +81,7 @@ func Open(path string) (*SQLite, error) {
 		return nil, err
 	}
 	uri := url.URL{Scheme: "file", Path: filepath.ToSlash(absolute)}
-	db, err := sql.Open("sqlite3", uri.String()+"?_busy_timeout=5000&_foreign_keys=on")
+	db, err := sql.Open("sqlite3", uri.String()+"?_journal_mode=WAL&_busy_timeout=5000&_foreign_keys=on")
 	if err != nil {
 		return nil, err
 	}
@@ -575,6 +581,32 @@ func migrate(db *sql.DB) error {
 			return err
 		}
 	}
+	if version < 10 {
+		tx, err := db.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+
+		if _, err := tx.Exec(`CREATE TABLE IF NOT EXISTS idempotency_keys (
+			cache_key TEXT PRIMARY KEY,
+			status INTEGER NOT NULL,
+			location TEXT NOT NULL DEFAULT '',
+			body BLOB NOT NULL,
+			expires_at TEXT NOT NULL
+		)`); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("CREATE INDEX IF NOT EXISTS idx_idempotency_keys_expires_at ON idempotency_keys(expires_at)"); err != nil {
+			return err
+		}
+		if _, err := tx.Exec("PRAGMA user_version = 10"); err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 
@@ -604,6 +636,8 @@ func tableColumns(tx *sql.Tx, table string) (map[string]bool, error) {
 
 func (s *SQLite) Close() error { return s.db.Close() }
 
+func (s *SQLite) PingContext(ctx context.Context) error { return s.db.PingContext(ctx) }
+
 const defectSelectColumns = `SELECT d.id, d.project_id, d.title, d.location, d.description, d.category, d.priority, d.status,
 	d.assignee, d.due_date,
 	(SELECT COUNT(*) FROM defect_photos p WHERE p.defect_id = d.id) AS photo_count,
@@ -614,13 +648,19 @@ const defectSelectColumns = `SELECT d.id, d.project_id, d.title, d.location, d.d
 
 // List returns the latest 200 observations to bound response size.
 func (s *SQLite) List(ctx context.Context) ([]model.Defect, error) {
-	return s.ListFiltered(ctx, model.DefectFilter{})
+	return s.ListFiltered(ctx, model.DefectFilter{Limit: 200})
 }
 
 var likeEscaper = strings.NewReplacer(`\`, `\\`, `%`, `\%`, `_`, `\_`)
 
-// ListFiltered returns the latest 200 observations matching the filter.
-func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error) {
+const (
+	defaultListLimit  = 100
+	maxListLimit      = 500
+	exportSafetyLimit = 2000
+	inBatchSize       = 400
+)
+
+func buildFilterWhere(filter model.DefectFilter) (string, []any) {
 	var (
 		conditions []string
 		args       []any
@@ -657,11 +697,56 @@ func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([
 		conditions = append(conditions, `(d.title LIKE ? ESCAPE '\' OR d.location LIKE ? ESCAPE '\' OR d.description LIKE ? ESCAPE '\' OR d.assignee LIKE ? ESCAPE '\')`)
 		args = append(args, pattern, pattern, pattern, pattern)
 	}
-	query := defectSelectColumns
-	if len(conditions) > 0 {
-		query += " WHERE " + strings.Join(conditions, " AND ")
+	if len(conditions) == 0 {
+		return "", args
 	}
-	query += " ORDER BY d.id DESC LIMIT 200"
+	return " WHERE " + strings.Join(conditions, " AND "), args
+}
+
+func orderByClause(sort string) string {
+	switch sort {
+	case "oldest":
+		return " ORDER BY d.id ASC"
+	case "due_asc":
+		return " ORDER BY CASE WHEN d.due_date = '' THEN 1 ELSE 0 END ASC, d.due_date ASC, d.id DESC"
+	case "priority_desc":
+		return " ORDER BY CASE d.priority WHEN 'High' THEN 1 WHEN 'Medium' THEN 2 ELSE 3 END ASC, d.id DESC"
+	case "status":
+		return " ORDER BY CASE d.status WHEN 'Open' THEN 1 WHEN 'In progress' THEN 2 WHEN 'Ready for review' THEN 3 ELSE 4 END ASC, d.id DESC"
+	default:
+		return " ORDER BY d.id DESC"
+	}
+}
+
+// CountFiltered returns the total number of defects matching the filter.
+func (s *SQLite) CountFiltered(ctx context.Context, filter model.DefectFilter) (int, error) {
+	where, args := buildFilterWhere(filter)
+	var count int
+	err := s.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM defects d"+where, args...).Scan(&count)
+	return count, err
+}
+
+// ListFiltered returns defects matching the filter with sorting and pagination.
+func (s *SQLite) ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error) {
+	where, args := buildFilterWhere(filter)
+	offset := filter.Offset
+	if offset < 0 {
+		offset = 0
+	}
+	var limit int
+	switch {
+	case filter.Limit < 0:
+		limit = exportSafetyLimit
+	case filter.Limit == 0:
+		limit = defaultListLimit
+	default:
+		limit = filter.Limit
+		if limit > maxListLimit {
+			limit = maxListLimit
+		}
+	}
+	query := defectSelectColumns + where + orderByClause(filter.Sort) + " LIMIT ? OFFSET ?"
+	args = append(args, limit, offset)
 
 	rows, err := s.db.QueryContext(ctx, query, args...)
 	if err != nil {
@@ -904,8 +989,142 @@ func (s *SQLite) SummaryByProject(ctx context.Context, projectID int64) (model.S
 	return summary, err
 }
 
+// CountAssignedOpenByProject counts non-resolved defects in the project assigned
+// to any of the provided display names or usernames (case-insensitive).
+func (s *SQLite) CountAssignedOpenByProject(ctx context.Context, projectID int64, assignees []string) (int, error) {
+	seen := make(map[string]struct{}, len(assignees))
+	clean := make([]string, 0, len(assignees))
+	for _, a := range assignees {
+		norm := strings.ToLower(strings.TrimSpace(a))
+		if norm == "" {
+			continue
+		}
+		if _, ok := seen[norm]; ok {
+			continue
+		}
+		seen[norm] = struct{}{}
+		clean = append(clean, norm)
+	}
+	if len(clean) == 0 {
+		return 0, nil
+	}
+	placeholders := strings.Repeat("?,", len(clean)-1) + "?"
+	query := `SELECT COUNT(*) FROM defects WHERE status != 'Resolved'`
+	args := make([]any, 0, len(clean)+1)
+	if projectID > 0 {
+		query += ` AND project_id = ?`
+		args = append(args, projectID)
+	}
+	query += ` AND LOWER(TRIM(assignee)) IN (` + placeholders + `)`
+	for _, name := range clean {
+		args = append(args, name)
+	}
+	var count int
+	err := s.db.QueryRowContext(ctx, query, args...).Scan(&count)
+	return count, err
+}
+
+// CategoryBreakdownByProject returns open and total defect counts grouped by category.
+func (s *SQLite) CategoryBreakdownByProject(ctx context.Context, projectID int64) ([]model.CategoryBreakdown, error) {
+	query := `SELECT category,
+		COALESCE(SUM(CASE WHEN status != 'Resolved' THEN 1 ELSE 0 END), 0) AS open_count,
+		COUNT(*) AS total_count
+		FROM defects`
+	var args []any
+	if projectID > 0 {
+		query += ` WHERE project_id = ?`
+		args = append(args, projectID)
+	}
+	query += ` GROUP BY category ORDER BY open_count DESC, total_count DESC, category ASC`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	breakdown := make([]model.CategoryBreakdown, 0)
+	for rows.Next() {
+		var item model.CategoryBreakdown
+		if err := rows.Scan(&item.Category, &item.OpenCount, &item.TotalCount); err != nil {
+			return nil, err
+		}
+		breakdown = append(breakdown, item)
+	}
+	return breakdown, rows.Err()
+}
+
+func uniquePositiveIDs(ids []int) []int {
+	if len(ids) == 0 {
+		return nil
+	}
+	seen := make(map[int]struct{}, len(ids))
+	out := make([]int, 0, len(ids))
+	for _, id := range ids {
+		if id <= 0 {
+			continue
+		}
+		if _, ok := seen[id]; ok {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+	}
+	return out
+}
+
 func photoURL(defectID, photoID int) string {
 	return fmt.Sprintf("/api/defects/%d/photos/%d", defectID, photoID)
+}
+
+func (s *SQLite) ListPhotosByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Photo, error) {
+	result := make(map[int][]model.Photo)
+	unique := uniquePositiveIDs(defectIDs)
+	if len(unique) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(unique); start += inBatchSize {
+		end := start + inBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(
+			ctx,
+			`SELECT id, defect_id, storage_name, original_name, content_type, size_bytes, created_at
+			 FROM defect_photos WHERE defect_id IN (`+placeholders+`) ORDER BY id ASC`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var p model.Photo
+			if err := rows.Scan(
+				&p.ID,
+				&p.DefectID,
+				&p.StorageName,
+				&p.Filename,
+				&p.ContentType,
+				&p.SizeBytes,
+				&p.CreatedAt,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			p.URL = photoURL(p.DefectID, p.ID)
+			result[p.DefectID] = append(result[p.DefectID], p)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return result, nil
 }
 
 func (s *SQLite) ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error) {
@@ -1003,6 +1222,56 @@ func (s *SQLite) DeletePhoto(ctx context.Context, defectID, photoID int) (model.
 		return model.Photo{}, ErrNotFound
 	}
 	return photo, nil
+}
+
+func (s *SQLite) ListNotesByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Note, error) {
+	result := make(map[int][]model.Note)
+	unique := uniquePositiveIDs(defectIDs)
+	if len(unique) == 0 {
+		return result, nil
+	}
+	for start := 0; start < len(unique); start += inBatchSize {
+		end := start + inBatchSize
+		if end > len(unique) {
+			end = len(unique)
+		}
+		chunk := unique[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		rows, err := s.db.QueryContext(
+			ctx,
+			`SELECT id, defect_id, kind, author, body, created_at
+			 FROM defect_notes WHERE defect_id IN (`+placeholders+`) ORDER BY id ASC`,
+			args...,
+		)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var n model.Note
+			if err := rows.Scan(
+				&n.ID,
+				&n.DefectID,
+				&n.Kind,
+				&n.Author,
+				&n.Body,
+				&n.CreatedAt,
+			); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			result[n.DefectID] = append(result[n.DefectID], n)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return nil, err
+		}
+		rows.Close()
+	}
+	return result, nil
 }
 
 func (s *SQLite) ListNotes(ctx context.Context, defectID int) ([]model.Note, error) {
@@ -1248,4 +1517,72 @@ func (s *SQLite) SetDefectPin(ctx context.Context, defectID int, floorPlanID int
 		return model.Defect{}, ErrNotFound
 	}
 	return s.GetByID(ctx, defectID)
+}
+
+// IdempotencyRecord holds a persisted HTTP response for X-Idempotency-Key replay.
+type IdempotencyRecord struct {
+	Status    int
+	Location  string
+	Body      []byte
+	ExpiresAt time.Time
+}
+
+// IdempotencyStore is an optional repository capability for durable idempotency caching.
+type IdempotencyStore interface {
+	GetIdempotency(ctx context.Context, cacheKey string, now time.Time) (IdempotencyRecord, bool, error)
+	SaveIdempotency(ctx context.Context, cacheKey string, rec IdempotencyRecord) error
+}
+
+func (s *SQLite) GetIdempotency(ctx context.Context, cacheKey string, now time.Time) (IdempotencyRecord, bool, error) {
+	var (
+		rec          IdempotencyRecord
+		expiresAtStr string
+	)
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT status, location, body, expires_at
+		 FROM idempotency_keys
+		 WHERE cache_key = ?`,
+		cacheKey,
+	).Scan(&rec.Status, &rec.Location, &rec.Body, &expiresAtStr)
+	if errors.Is(err, sql.ErrNoRows) {
+		return IdempotencyRecord{}, false, nil
+	}
+	if err != nil {
+		return IdempotencyRecord{}, false, err
+	}
+	expiresAt, err := time.Parse(time.RFC3339Nano, expiresAtStr)
+	if err != nil {
+		return IdempotencyRecord{}, false, err
+	}
+	if !expiresAt.After(now) {
+		if _, delErr := s.db.ExecContext(ctx, `DELETE FROM idempotency_keys WHERE cache_key = ?`, cacheKey); delErr != nil {
+			return IdempotencyRecord{}, false, delErr
+		}
+		return IdempotencyRecord{}, false, nil
+	}
+	rec.ExpiresAt = expiresAt
+	return rec, true, nil
+}
+
+func (s *SQLite) SaveIdempotency(ctx context.Context, cacheKey string, rec IdempotencyRecord) error {
+	now := time.Now().UTC()
+	if _, err := s.db.ExecContext(
+		ctx,
+		`DELETE FROM idempotency_keys WHERE expires_at <= ?`,
+		now.Format(time.RFC3339Nano),
+	); err != nil {
+		return err
+	}
+	body := rec.Body
+	if body == nil {
+		body = []byte{}
+	}
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT OR REPLACE INTO idempotency_keys (cache_key, status, location, body, expires_at)
+		 VALUES (?, ?, ?, ?, ?)`,
+		cacheKey, rec.Status, rec.Location, body, rec.ExpiresAt.UTC().Format(time.RFC3339Nano),
+	)
+	return err
 }

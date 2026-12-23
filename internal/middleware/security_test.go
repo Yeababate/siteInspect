@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestHostHeadersAndRecovery(t *testing.T) {
@@ -444,5 +445,247 @@ func TestPhotoUploadMiddlewareRulesAndSegmentMatching(t *testing.T) {
 		if rrOver.Code != http.StatusRequestEntityTooLarge || !lastMaxBytes {
 			t.Fatalf("oversized floor plan upload got status=%d maxBytes=%v, want 413/true", rrOver.Code, lastMaxBytes)
 		}
+	})
+}
+
+func TestPerIPRateLimitIsolationAndProxyExtraction(t *testing.T) {
+	const origin = "http://example.com"
+	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), origin)
+
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, origin+"/api/summary", nil))
+	cookie := get.Result().Cookies()[0]
+
+	sendPost := func(remoteAddr, xRealIP, xff string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, origin+"/api/defects", strings.NewReader(`{}`))
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-CSRF-Token", cookie.Value)
+		if xRealIP != "" {
+			req.Header.Set("X-Real-IP", xRealIP)
+		}
+		if xff != "" {
+			req.Header.Set("X-Forwarded-For", xff)
+		}
+		req.AddCookie(cookie)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// Exhaust IP A's burst of 20 writes.
+	for i := 0; i < 20; i++ {
+		rr := sendPost("203.0.113.10:12345", "", "")
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("IP A request %d: got %d want 204", i, rr.Code)
+		}
+	}
+	// 21st request from IP A is rate limited.
+	rrLimited := sendPost("203.0.113.10:54321", "", "")
+	assertMiddlewareJSONError(t, rrLimited, http.StatusTooManyRequests, "rate_limited")
+
+	// Spoofing X-Real-IP / X-Forwarded-For from a non-loopback peer does NOT bypass IP A's limit.
+	rrSpoofed := sendPost("203.0.113.10:54322", "198.51.100.99", "198.51.100.99")
+	assertMiddlewareJSONError(t, rrSpoofed, http.StatusTooManyRequests, "rate_limited")
+
+	// A different IP (IP B) is completely unaffected by IP A exhausting its bucket.
+	rrB := sendPost("203.0.113.11:22222", "", "")
+	if rrB.Code != http.StatusNoContent {
+		t.Fatalf("IP B request: got %d want 204", rrB.Code)
+	}
+
+	// Requests arriving from loopback reverse proxy use X-Real-IP or rightmost non-loopback X-Forwarded-For.
+	rrProxyA := sendPost("127.0.0.1:40000", "203.0.113.10", "")
+	assertMiddlewareJSONError(t, rrProxyA, http.StatusTooManyRequests, "rate_limited")
+
+	rrProxyXFF := sendPost("[::1]:40001", "", "198.51.100.1, 203.0.113.10, 127.0.0.1")
+	assertMiddlewareJSONError(t, rrProxyXFF, http.StatusTooManyRequests, "rate_limited")
+
+	rrProxyFresh := sendPost("127.0.0.1:40002", "", "203.0.113.10, 198.51.100.55")
+	if rrProxyFresh.Code != http.StatusNoContent {
+		t.Fatalf("loopback proxy with fresh client IP: got %d want 204", rrProxyFresh.Code)
+	}
+}
+
+func TestAuthEndpointStricterRateLimit(t *testing.T) {
+	const origin = "http://example.com"
+	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}), origin)
+
+	get := httptest.NewRecorder()
+	h.ServeHTTP(get, httptest.NewRequest(http.MethodGet, origin+"/api/summary", nil))
+	cookie := get.Result().Cookies()[0]
+
+	send := func(path, remoteAddr string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, origin+path, strings.NewReader(`{}`))
+		req.RemoteAddr = remoteAddr
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", origin)
+		req.Header.Set("X-CSRF-Token", cookie.Value)
+		req.AddCookie(cookie)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// First 10 requests to /api/auth/login from IP A succeed.
+	for i := 0; i < 10; i++ {
+		rr := send("/api/auth/login", "198.51.100.10:1111")
+		if rr.Code != http.StatusNoContent {
+			t.Fatalf("login request %d: got %d want 204", i, rr.Code)
+		}
+	}
+
+	// 11th request to /api/auth/login from IP A is rate limited with Retry-After: 5.
+	rr11 := send("/api/auth/login", "198.51.100.10:1112")
+	assertMiddlewareJSONError(t, rr11, http.StatusTooManyRequests, "rate_limited")
+	if rr11.Header().Get("Retry-After") != "5" {
+		t.Fatalf("Retry-After = %q, want 5", rr11.Header().Get("Retry-After"))
+	}
+
+	// /api/auth/forgot-password shares the stricter auth limiter for the same IP.
+	rrForgot := send("/api/auth/forgot-password", "198.51.100.10:1113")
+	assertMiddlewareJSONError(t, rrForgot, http.StatusTooManyRequests, "rate_limited")
+
+	// Another IP is still allowed to call /api/auth/login.
+	rrOtherIP := send("/api/auth/login", "198.51.100.11:2222")
+	if rrOtherIP.Code != http.StatusNoContent {
+		t.Fatalf("other IP login request: got %d want 204", rrOtherIP.Code)
+	}
+
+	// IP A can still make normal API writes since its general bucket still has tokens.
+	rrNormal := send("/api/defects", "198.51.100.10:1114")
+	if rrNormal.Code != http.StatusNoContent {
+		t.Fatalf("normal API write after auth rate limit: got %d want 204", rrNormal.Code)
+	}
+}
+
+func TestIPRateLimiterBoundedEviction(t *testing.T) {
+	base := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	l := newIPRateLimiter(1, 2, 5*time.Minute, time.Minute, 3)
+
+	// Insert 3 distinct IPs at staggered times.
+	if !l.allow("10.0.0.1", base) {
+		t.Fatal("expected 10.0.0.1 allowed")
+	}
+	if !l.allow("10.0.0.2", base.Add(time.Second)) {
+		t.Fatal("expected 10.0.0.2 allowed")
+	}
+	if !l.allow("10.0.0.3", base.Add(2*time.Second)) {
+		t.Fatal("expected 10.0.0.3 allowed")
+	}
+	if len(l.buckets) != 3 {
+		t.Fatalf("buckets len = %d, want 3", len(l.buckets))
+	}
+
+	// Inserting a 4th IP must evict the oldest (10.0.0.1) so map stays bounded at maxEntries.
+	if !l.allow("10.0.0.4", base.Add(3*time.Second)) {
+		t.Fatal("expected 10.0.0.4 allowed")
+	}
+	if len(l.buckets) != 3 {
+		t.Fatalf("buckets len after eviction = %d, want 3", len(l.buckets))
+	}
+	if _, exists := l.buckets["10.0.0.1"]; exists {
+		t.Fatal("expected oldest IP 10.0.0.1 to be evicted")
+	}
+
+	// Advancing past staleAfter cleans up all stale buckets on the next call.
+	if !l.allow("10.0.0.5", base.Add(10*time.Minute)) {
+		t.Fatal("expected 10.0.0.5 allowed")
+	}
+	if len(l.buckets) != 1 {
+		t.Fatalf("buckets len after stale cleanup = %d, want 1", len(l.buckets))
+	}
+}
+
+func TestCacheControlHeaders(t *testing.T) {
+	const origin = "http://example.com"
+	h := Security(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}), origin)
+
+	for _, tc := range []struct {
+		method string
+		path   string
+		want   string
+	}{
+		{http.MethodGet, "/static/app.js", "public, max-age=3600"},
+		{http.MethodHead, "/static/styles.css", "public, max-age=3600"},
+		{http.MethodGet, "/static/img/logo.png", "public, max-age=86400"},
+		{http.MethodHead, "/static/video/hero.mp4", "public, max-age=86400"},
+		{http.MethodPost, "/static/app.js", "no-store"},
+		{http.MethodGet, "/", "no-store"},
+		{http.MethodGet, "/defects", "no-store"},
+		{http.MethodGet, "/api/defects", "no-store"},
+		{http.MethodPost, "/api/defects", "no-store"},
+	} {
+		req := httptest.NewRequest(tc.method, origin+tc.path, nil)
+		rr := httptest.NewRecorder()
+		h.ServeHTTP(rr, req)
+		if got := rr.Header().Get("Cache-Control"); got != tc.want {
+			t.Fatalf("%s %s: Cache-Control = %q, want %q", tc.method, tc.path, got, tc.want)
+		}
+		if tc.want != "no-store" && len(rr.Result().Cookies()) != 0 {
+			t.Fatalf("%s %s: cacheable static response must not emit Set-Cookie, got %v", tc.method, tc.path, rr.Result().Cookies())
+		}
+	}
+}
+
+func TestCSRFSecretPersistsAcrossRestarts(t *testing.T) {
+	const origin = "http://example.com"
+	okHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	})
+
+	t.Run("shared CSRF_SECRET accepts tokens across restarts", func(t *testing.T) {
+		t.Setenv("CSRF_SECRET", "stable-test-csrf-secret-at-least-32-chars")
+
+		h1 := Security(okHandler, origin)
+		h2 := Security(okHandler, origin)
+
+		getRR := httptest.NewRecorder()
+		h1.ServeHTTP(getRR, httptest.NewRequest(http.MethodGet, origin+"/api/defects", nil))
+		cookies := getRR.Result().Cookies()
+		if len(cookies) != 1 {
+			t.Fatalf("expected 1 CSRF cookie, got %d", len(cookies))
+		}
+		cookie := cookies[0]
+
+		postReq := httptest.NewRequest(http.MethodPost, origin+"/api/defects", strings.NewReader(`{}`))
+		postReq.Header.Set("Content-Type", "application/json")
+		postReq.Header.Set("Origin", origin)
+		postReq.Header.Set("X-CSRF-Token", cookie.Value)
+		postReq.AddCookie(cookie)
+
+		postRR := httptest.NewRecorder()
+		h2.ServeHTTP(postRR, postReq)
+		if postRR.Code != http.StatusNoContent {
+			t.Fatalf("second Security instance rejected token from first: status=%d body=%s", postRR.Code, postRR.Body.String())
+		}
+	})
+
+	t.Run("unset CSRF_SECRET generates independent random keys", func(t *testing.T) {
+		t.Setenv("CSRF_SECRET", "")
+
+		h1 := Security(okHandler, origin)
+		h2 := Security(okHandler, origin)
+
+		getRR := httptest.NewRecorder()
+		h1.ServeHTTP(getRR, httptest.NewRequest(http.MethodGet, origin+"/api/defects", nil))
+		cookie := getRR.Result().Cookies()[0]
+
+		postReq := httptest.NewRequest(http.MethodPost, origin+"/api/defects", strings.NewReader(`{}`))
+		postReq.Header.Set("Content-Type", "application/json")
+		postReq.Header.Set("Origin", origin)
+		postReq.Header.Set("X-CSRF-Token", cookie.Value)
+		postReq.AddCookie(cookie)
+
+		postRR := httptest.NewRecorder()
+		h2.ServeHTTP(postRR, postReq)
+		assertMiddlewareJSONError(t, postRR, http.StatusForbidden, "forbidden")
 	})
 }

@@ -25,7 +25,9 @@ type Config struct {
 
 // Mailer sends plain-text transactional emails over SMTP using only the Go standard library.
 type Mailer struct {
-	cfg Config
+	cfg         Config
+	dialTimeout func(network, addr string, timeout time.Duration) (net.Conn, error)
+	tlsConfig   *tls.Config
 }
 
 // New constructs a Mailer from cfg, defaulting Port to "587" when omitted.
@@ -37,7 +39,10 @@ func New(cfg Config) *Mailer {
 	if cfg.Port == "" {
 		cfg.Port = "587"
 	}
-	return &Mailer{cfg: cfg}
+	return &Mailer{
+		cfg:         cfg,
+		dialTimeout: net.DialTimeout,
+	}
 }
 
 // Enabled reports whether SMTP host and sender address are configured.
@@ -56,13 +61,23 @@ func (m *Mailer) Send(to, subject, body string) error {
 	}
 
 	addr := net.JoinHostPort(m.cfg.Host, m.cfg.Port)
+	tlsCfg := &tls.Config{
+		ServerName: m.cfg.Host,
+		MinVersion: tls.VersionTLS12,
+	}
+	if m.tlsConfig != nil {
+		tlsCfg = m.tlsConfig.Clone()
+		if tlsCfg.ServerName == "" {
+			tlsCfg.ServerName = m.cfg.Host
+		}
+		if tlsCfg.MinVersion < tls.VersionTLS12 {
+			tlsCfg.MinVersion = tls.VersionTLS12
+		}
+	}
 	var client *smtp.Client
 	if m.cfg.Port == "465" {
 		dialer := &net.Dialer{Timeout: 10 * time.Second}
-		conn, err := tls.DialWithDialer(dialer, "tcp", addr, &tls.Config{
-			ServerName: m.cfg.Host,
-			MinVersion: tls.VersionTLS12,
-		})
+		conn, err := tls.DialWithDialer(dialer, "tcp", addr, tlsCfg)
 		if err != nil {
 			return fmt.Errorf("smtp tls dial: %w", err)
 		}
@@ -72,7 +87,11 @@ func (m *Mailer) Send(to, subject, body string) error {
 			return fmt.Errorf("smtp client: %w", err)
 		}
 	} else {
-		conn, err := net.DialTimeout("tcp", addr, 10*time.Second)
+		dialFn := m.dialTimeout
+		if dialFn == nil {
+			dialFn = net.DialTimeout
+		}
+		conn, err := dialFn("tcp", addr, 10*time.Second)
 		if err != nil {
 			return fmt.Errorf("smtp dial: %w", err)
 		}
@@ -82,13 +101,13 @@ func (m *Mailer) Send(to, subject, body string) error {
 			return fmt.Errorf("smtp client: %w", err)
 		}
 		if ok, _ := client.Extension("STARTTLS"); ok {
-			if err := client.StartTLS(&tls.Config{
-				ServerName: m.cfg.Host,
-				MinVersion: tls.VersionTLS12,
-			}); err != nil {
+			if err := client.StartTLS(tlsCfg); err != nil {
 				client.Close()
 				return fmt.Errorf("smtp starttls: %w", err)
 			}
+		} else if !isLoopbackHost(m.cfg.Host) {
+			client.Close()
+			return fmt.Errorf("smtp server %s does not advertise STARTTLS; refusing plaintext connection", m.cfg.Host)
 		}
 	}
 	defer client.Close()
@@ -159,6 +178,17 @@ func formatMessage(from, to, subject, body string) (fromEnvelope string, toEnvel
 		b.WriteString("\r\n")
 	}
 	return parsedFrom.Address, parsedTo.Address, []byte(b.String()), nil
+}
+
+func isLoopbackHost(host string) bool {
+	h := strings.TrimSpace(host)
+	h = strings.TrimPrefix(h, "[")
+	h = strings.TrimSuffix(h, "]")
+	if strings.EqualFold(h, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(h)
+	return ip != nil && ip.IsLoopback()
 }
 
 func hasCRLF(s string) bool {

@@ -62,44 +62,75 @@ func (s *DefectService) List(ctx context.Context) ([]model.Defect, error) {
 	return s.repository.List(ctx)
 }
 
-func (s *DefectService) ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error) {
+func validSort(value string) bool {
+	switch value {
+	case "", "newest", "oldest", "due_asc", "priority_desc", "status":
+		return true
+	default:
+		return false
+	}
+}
+
+func validateFilter(filter model.DefectFilter) (model.DefectFilter, error) {
 	if filter.Status != "" && !validStatus(filter.Status) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	if filter.Priority != "" && !validPriority(filter.Priority) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	if filter.Category != "" && !validCategory(filter.Category) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
+	}
+	if !validSort(filter.Sort) {
+		return model.DefectFilter{}, ErrInvalidFilter
+	}
+	if filter.Offset < 0 {
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	if !utf8.ValidString(filter.Location) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	filter.Location = strings.TrimSpace(filter.Location)
 	if filter.Location != "" {
 		if utf8.RuneCountInString(filter.Location) > 160 || strings.IndexFunc(filter.Location, unicode.IsControl) >= 0 {
-			return nil, ErrInvalidFilter
+			return model.DefectFilter{}, ErrInvalidFilter
 		}
 	}
 	if !utf8.ValidString(filter.Assignee) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	filter.Assignee = strings.TrimSpace(filter.Assignee)
 	if filter.Assignee != "" {
 		if utf8.RuneCountInString(filter.Assignee) > 80 || strings.IndexFunc(filter.Assignee, unicode.IsControl) >= 0 {
-			return nil, ErrInvalidFilter
+			return model.DefectFilter{}, ErrInvalidFilter
 		}
 	}
 	if !utf8.ValidString(filter.Query) {
-		return nil, ErrInvalidFilter
+		return model.DefectFilter{}, ErrInvalidFilter
 	}
 	filter.Query = strings.TrimSpace(filter.Query)
 	if filter.Query != "" {
 		if utf8.RuneCountInString(filter.Query) > 160 || strings.IndexFunc(filter.Query, unicode.IsControl) >= 0 {
-			return nil, ErrInvalidFilter
+			return model.DefectFilter{}, ErrInvalidFilter
 		}
 	}
-	return s.repository.ListFiltered(ctx, filter)
+	return filter, nil
+}
+
+func (s *DefectService) ListFiltered(ctx context.Context, filter model.DefectFilter) ([]model.Defect, error) {
+	cleaned, err := validateFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	return s.repository.ListFiltered(ctx, cleaned)
+}
+
+func (s *DefectService) CountFiltered(ctx context.Context, filter model.DefectFilter) (int, error) {
+	cleaned, err := validateFilter(filter)
+	if err != nil {
+		return 0, err
+	}
+	return s.repository.CountFiltered(ctx, cleaned)
 }
 
 func (s *DefectService) ListLocations(ctx context.Context) ([]string, error) {
@@ -438,6 +469,14 @@ func (s *DefectService) SummaryByProject(ctx context.Context, projectID int64) (
 	return s.repository.SummaryByProject(ctx, projectID)
 }
 
+func (s *DefectService) CountAssignedOpenByProject(ctx context.Context, projectID int64, assignees ...string) (int, error) {
+	return s.repository.CountAssignedOpenByProject(ctx, projectID, assignees)
+}
+
+func (s *DefectService) CategoryBreakdownByProject(ctx context.Context, projectID int64) ([]model.CategoryBreakdown, error) {
+	return s.repository.CategoryBreakdownByProject(ctx, projectID)
+}
+
 func (s *DefectService) ListPhotos(ctx context.Context, defectID int) ([]model.Photo, error) {
 	if defectID <= 0 {
 		return nil, ErrNotFound
@@ -446,6 +485,15 @@ func (s *DefectService) ListPhotos(ctx context.Context, defectID int) ([]model.P
 		return nil, err
 	}
 	return s.repository.ListPhotos(ctx, defectID)
+}
+
+func (s *DefectService) ListPhotosByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Photo, error) {
+	return s.repository.ListPhotosByDefectIDs(ctx, defectIDs)
+}
+
+// PhotoFilePath returns the validated on-disk path for a photo record.
+func (s *DefectService) PhotoFilePath(photo model.Photo) (string, error) {
+	return s.safePhotoPath(photo.StorageName)
 }
 
 func (s *DefectService) GetPhoto(ctx context.Context, defectID, photoID int) (model.Photo, string, error) {
@@ -535,6 +583,10 @@ func (s *DefectService) ListNotes(ctx context.Context, defectID int) ([]model.No
 		return nil, err
 	}
 	return s.repository.ListNotes(ctx, defectID)
+}
+
+func (s *DefectService) ListNotesByDefectIDs(ctx context.Context, defectIDs []int) (map[int][]model.Note, error) {
+	return s.repository.ListNotesByDefectIDs(ctx, defectIDs)
 }
 
 func (s *DefectService) AddNote(ctx context.Context, defectID int, author, body string) (model.Note, error) {
@@ -984,4 +1036,20 @@ func validStatus(value string) bool {
 	default:
 		return false
 	}
+}
+
+func (s *DefectService) GetIdempotency(ctx context.Context, cacheKey string, now time.Time) (repository.IdempotencyRecord, bool, error) {
+	store, ok := s.repository.(repository.IdempotencyStore)
+	if !ok {
+		return repository.IdempotencyRecord{}, false, nil
+	}
+	return store.GetIdempotency(ctx, cacheKey, now)
+}
+
+func (s *DefectService) SaveIdempotency(ctx context.Context, cacheKey string, rec repository.IdempotencyRecord) error {
+	store, ok := s.repository.(repository.IdempotencyStore)
+	if !ok {
+		return nil
+	}
+	return store.SaveIdempotency(ctx, cacheKey, rec)
 }

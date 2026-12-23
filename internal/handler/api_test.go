@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -69,6 +70,7 @@ func newAPIEnv(t *testing.T) *apiEnv {
 	mux.HandleFunc("POST /defects", pages.CreateDefect)
 	mux.HandleFunc("GET /floor-plans", pages.FloorPlans)
 	mux.HandleFunc("GET /team", pages.Team)
+	mux.HandleFunc("GET /reports/print", pages.Report)
 	mux.HandleFunc("GET /login", pages.Login)
 	mux.HandleFunc("GET /setup", pages.Setup)
 	api.RegisterRoutes(mux)
@@ -773,6 +775,46 @@ func TestAPIExportPDF(t *testing.T) {
 	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects/export.pdf?overdue=invalid", ""), http.StatusBadRequest, "bad_request")
 }
 
+func TestAPIExportPDFTimezone(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+
+	if _, err := env.repo.Create(ctx, model.Defect{
+		Title:    "Timezone check defect",
+		Location: "Level 01",
+		Priority: "Medium",
+		Category: "General",
+	}); err != nil {
+		t.Fatalf("seed defect: %v", err)
+	}
+
+	// Valid IANA timezone embeds EST or EDT in GeneratedAt.
+	rr := env.doJSON(http.MethodGet, "/api/defects/export.pdf?tz=America/New_York", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects/export.pdf?tz=America/New_York: %d %s", rr.Code, rr.Body.String())
+	}
+	nyLoc, err := time.LoadLocation("America/New_York")
+	if err != nil {
+		t.Fatalf("LoadLocation: %v", err)
+	}
+	nyZone, _ := time.Now().In(nyLoc).Zone()
+	nyText := rr.Body.String()
+	if !strings.Contains(nyText, " "+nyZone+")") {
+		t.Fatalf("expected PDF GeneratedAt to embed %q, body did not contain it", nyZone)
+	}
+
+	// Invalid, Local, overly long, or control-char tz values safely fall back to UTC.
+	for _, tc := range []string{"", "Local", "local", "Invalid/Zone", strings.Repeat("A", 65), "UTC%0A"} {
+		fallbackRR := env.doJSON(http.MethodGet, "/api/defects/export.pdf?tz="+tc, "")
+		if fallbackRR.Code != http.StatusOK {
+			t.Fatalf("fallback tz=%q status=%d: %s", tc, fallbackRR.Code, fallbackRR.Body.String())
+		}
+		if !strings.Contains(fallbackRR.Body.String(), " UTC)") {
+			t.Fatalf("expected fallback tz=%q to embed UTC", tc)
+		}
+	}
+}
+
 func TestAPIPhotosUploadStreamDeleteAndDefectCleanup(t *testing.T) {
 	env := newAPIEnv(t)
 	ctx := context.Background()
@@ -1323,4 +1365,758 @@ func TestAPILocationFilterAndLocationsList(t *testing.T) {
 	// Invalid ?location= parameter -> 400 bad_request.
 	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects?location="+strings.Repeat("a", 161), ""), http.StatusBadRequest, "bad_request")
 	assertAPIError(t, env.doJSON(http.MethodGet, "/api/defects?location=bad%00loc", ""), http.StatusBadRequest, "bad_request")
+}
+
+func TestAPIPaginationAndSorting(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+
+	// Seed 5 defects with distinct priorities, statuses, and due dates.
+	d1, err := env.repo.Create(ctx, model.Defect{Title: "First item", Location: "L1", Priority: "Low", DueDate: "2026-06-15"})
+	if err != nil {
+		t.Fatalf("seed d1: %v", err)
+	}
+	resolved := "Resolved"
+	if _, err := env.repo.Update(ctx, int(d1), model.DefectUpdate{Status: &resolved}); err != nil {
+		t.Fatalf("update d1: %v", err)
+	}
+	d2, err := env.repo.Create(ctx, model.Defect{Title: "Second item", Location: "L1", Priority: "High", DueDate: ""})
+	if err != nil {
+		t.Fatalf("seed d2: %v", err)
+	}
+	inProg := "In progress"
+	if _, err := env.repo.Update(ctx, int(d2), model.DefectUpdate{Status: &inProg}); err != nil {
+		t.Fatalf("update d2: %v", err)
+	}
+	d3, err := env.repo.Create(ctx, model.Defect{Title: "Third item", Location: "L1", Priority: "Medium", DueDate: "2026-02-01"})
+	if err != nil {
+		t.Fatalf("seed d3: %v", err)
+	}
+	review := "Ready for review"
+	if _, err := env.repo.Update(ctx, int(d3), model.DefectUpdate{Status: &review}); err != nil {
+		t.Fatalf("update d3: %v", err)
+	}
+	d4, err := env.repo.Create(ctx, model.Defect{Title: "Fourth item", Location: "L1", Priority: "High", DueDate: "2026-04-01"})
+	if err != nil {
+		t.Fatalf("seed d4: %v", err)
+	}
+	d5, err := env.repo.Create(ctx, model.Defect{Title: "Fifth item", Location: "L2", Priority: "Medium", DueDate: ""})
+	if err != nil {
+		t.Fatalf("seed d5: %v", err)
+	}
+
+	type listResponse struct {
+		Defects    []model.Defect `json:"defects"`
+		TotalCount int            `json:"total_count"`
+		Limit      int            `json:"limit"`
+		Offset     int            `json:"offset"`
+		HasMore    bool           `json:"has_more"`
+	}
+
+	// Default pagination metadata.
+	rr := env.doJSON(http.MethodGet, "/api/defects", "")
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects: %d %s", rr.Code, rr.Body.String())
+	}
+	var resp listResponse
+	if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if resp.TotalCount != 5 || resp.Limit != 100 || resp.Offset != 0 || resp.HasMore {
+		t.Fatalf("unexpected default pagination: %+v", resp)
+	}
+
+	// Paginated pages with limit=2 and sort=oldest.
+	p1 := env.doJSON(http.MethodGet, "/api/defects?sort=oldest&limit=2&offset=0", "")
+	if p1.Code != http.StatusOK {
+		t.Fatalf("page 1: %d %s", p1.Code, p1.Body.String())
+	}
+	if err := json.Unmarshal(p1.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal page 1: %v", err)
+	}
+	if len(resp.Defects) != 2 || resp.TotalCount != 5 || resp.Limit != 2 || resp.Offset != 0 || !resp.HasMore ||
+		resp.Defects[0].ID != int(d1) || resp.Defects[1].ID != int(d2) {
+		t.Fatalf("unexpected page 1: %+v", resp)
+	}
+
+	p2 := env.doJSON(http.MethodGet, "/api/defects?sort=oldest&limit=2&offset=2", "")
+	if err := json.Unmarshal(p2.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal page 2: %v", err)
+	}
+	if len(resp.Defects) != 2 || resp.TotalCount != 5 || resp.Limit != 2 || resp.Offset != 2 || !resp.HasMore ||
+		resp.Defects[0].ID != int(d3) || resp.Defects[1].ID != int(d4) {
+		t.Fatalf("unexpected page 2: %+v", resp)
+	}
+
+	p3 := env.doJSON(http.MethodGet, "/api/defects?sort=oldest&limit=2&offset=4", "")
+	if err := json.Unmarshal(p3.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal page 3: %v", err)
+	}
+	if len(resp.Defects) != 1 || resp.TotalCount != 5 || resp.Limit != 2 || resp.Offset != 4 || resp.HasMore ||
+		resp.Defects[0].ID != int(d5) {
+		t.Fatalf("unexpected page 3: %+v", resp)
+	}
+
+	// Filtered pagination reports filtered total_count.
+	filtered := env.doJSON(http.MethodGet, "/api/defects?location=L1&limit=2&offset=0", "")
+	if err := json.Unmarshal(filtered.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("unmarshal filtered: %v", err)
+	}
+	if len(resp.Defects) != 2 || resp.TotalCount != 4 || !resp.HasMore {
+		t.Fatalf("unexpected filtered pagination: %+v", resp)
+	}
+
+	// Verify all 5 sort modes.
+	checkSort := func(mode string, wantIDs ...int64) {
+		t.Helper()
+		rec := env.doJSON(http.MethodGet, "/api/defects?sort="+url.QueryEscape(mode), "")
+		if rec.Code != http.StatusOK {
+			t.Fatalf("sort=%s: %d %s", mode, rec.Code, rec.Body.String())
+		}
+		var out listResponse
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("unmarshal sort=%s: %v", mode, err)
+		}
+		if len(out.Defects) != len(wantIDs) {
+			t.Fatalf("sort=%s len=%d, want %d", mode, len(out.Defects), len(wantIDs))
+		}
+		for i, want := range wantIDs {
+			if int64(out.Defects[i].ID) != want {
+				t.Fatalf("sort=%s [%d]=%d, want %d", mode, i, out.Defects[i].ID, want)
+			}
+		}
+	}
+	checkSort("newest", d5, d4, d3, d2, d1)
+	checkSort("oldest", d1, d2, d3, d4, d5)
+	checkSort("due_asc", d3, d4, d1, d5, d2)
+	checkSort("priority_desc", d4, d2, d5, d3, d1)
+	checkSort("status", d5, d4, d2, d3, d1)
+
+	// Invalid sort, limit, and offset -> 400 bad_request.
+	for _, bad := range []string{
+		"/api/defects?sort=invalid",
+		"/api/defects?sort=NEWEST",
+		"/api/defects?limit=0",
+		"/api/defects?limit=-5",
+		"/api/defects?limit=501",
+		"/api/defects?limit=abc",
+		"/api/defects?offset=-1",
+		"/api/defects?offset=xyz",
+	} {
+		assertAPIError(t, env.doJSON(http.MethodGet, bad, ""), http.StatusBadRequest, "bad_request")
+	}
+}
+
+func TestAPIExportsExceed200ItemsAndBatchPDF(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+
+	// Seed 205 defects so exports must exceed the legacy 200 cap.
+	for i := 1; i <= 205; i++ {
+		id, err := env.repo.Create(ctx, model.Defect{
+			Title:       fmt.Sprintf("Defect item %03d", i),
+			Location:    "Zone A",
+			Description: "Batch export verification",
+			Priority:    "Medium",
+		})
+		if err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+		if i == 1 || i == 205 {
+			if _, err := env.repo.CreateNote(ctx, model.Note{
+				DefectID: int(id),
+				Kind:     "comment",
+				Author:   "Inspector",
+				Body:     fmt.Sprintf("Note on %03d", i),
+			}); err != nil {
+				t.Fatalf("seed note %d: %v", i, err)
+			}
+		}
+	}
+	// Upload real PNG photos to defect 1 and defect 205 so PDF batch photo loading is exercised.
+	pngBytes := makeFloorPlanPNG(t, 16, 16)
+	if up := env.doMultipart(t, "/api/defects/1/photos", "photo", "first.png", pngBytes); up.Code != http.StatusCreated {
+		t.Fatalf("upload photo 1: %d %s", up.Code, up.Body.String())
+	}
+	if up := env.doMultipart(t, "/api/defects/205/photos", "photo", "last.png", pngBytes); up.Code != http.StatusCreated {
+		t.Fatalf("upload photo 205: %d %s", up.Code, up.Body.String())
+	}
+
+	// Default /api/defects returns 100 items with has_more=true and total_count=205.
+	listRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects: %d %s", listRR.Code, listRR.Body.String())
+	}
+	var listResp struct {
+		Defects    []model.Defect `json:"defects"`
+		TotalCount int            `json:"total_count"`
+		Limit      int            `json:"limit"`
+		Offset     int            `json:"offset"`
+		HasMore    bool           `json:"has_more"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal list: %v", err)
+	}
+	if len(listResp.Defects) != 100 || listResp.TotalCount != 205 || listResp.Limit != 100 || !listResp.HasMore {
+		t.Fatalf("unexpected default list over 205 items: len=%d total=%d limit=%d has_more=%v",
+			len(listResp.Defects), listResp.TotalCount, listResp.Limit, listResp.HasMore)
+	}
+
+	// CSV export includes all 205 defects (206 rows including header) without truncation headers.
+	csvRR := env.doJSON(http.MethodGet, "/api/defects/export.csv", "")
+	if csvRR.Code != http.StatusOK {
+		t.Fatalf("GET export.csv: %d %s", csvRR.Code, csvRR.Body.String())
+	}
+	if got := csvRR.Header().Get("X-Export-Truncated"); got != "" {
+		t.Fatalf("unexpected X-Export-Truncated on 205-item CSV: %q", got)
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(csvRR.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(csvRows) != 206 {
+		t.Fatalf("CSV rows = %d, want 206 (header + 205 defects)", len(csvRows))
+	}
+
+	// PDF export includes all 205 defects (both oldest 001 and newest 205) and embedded photos.
+	pdfRR := env.doJSON(http.MethodGet, "/api/defects/export.pdf", "")
+	if pdfRR.Code != http.StatusOK {
+		t.Fatalf("GET export.pdf: %d %s", pdfRR.Code, pdfRR.Body.String())
+	}
+	if got := pdfRR.Header().Get("X-Export-Truncated"); got != "" {
+		t.Fatalf("unexpected X-Export-Truncated on 205-item PDF: %q", got)
+	}
+	pdfText := pdfRR.Body.String()
+	for _, want := range []string{"Defect item 001", "Defect item 205", "TOTAL", "(205)", "Notes: 1", "/Im1 Do", "/Im2 Do"} {
+		if !strings.Contains(pdfText, want) {
+			t.Fatalf("PDF export missing %q", want)
+		}
+	}
+}
+
+func TestAPIExportTruncationHeadersAndSummary(t *testing.T) {
+	env := newAPIEnv(t)
+	ctx := context.Background()
+
+	// Seed 2003 defects to exceed the 2000-row export safety limit.
+	for i := 1; i <= 2003; i++ {
+		if _, err := env.repo.Create(ctx, model.Defect{
+			Title:    fmt.Sprintf("Defect %04d", i),
+			Location: "Zone A",
+			Priority: "Medium",
+		}); err != nil {
+			t.Fatalf("seed %d: %v", i, err)
+		}
+	}
+
+	csvRR := env.doJSON(http.MethodGet, "/api/defects/export.csv", "")
+	if csvRR.Code != http.StatusOK {
+		t.Fatalf("GET export.csv: %d %s", csvRR.Code, csvRR.Body.String())
+	}
+	if got := csvRR.Header().Get("X-Export-Truncated"); got != "true" {
+		t.Fatalf("CSV X-Export-Truncated = %q, want true", got)
+	}
+	if got := csvRR.Header().Get("X-Export-Total"); got != "2003" {
+		t.Fatalf("CSV X-Export-Total = %q, want 2003", got)
+	}
+	csvRows, err := csv.NewReader(strings.NewReader(csvRR.Body.String())).ReadAll()
+	if err != nil {
+		t.Fatalf("parse CSV: %v", err)
+	}
+	if len(csvRows) != 2001 {
+		t.Fatalf("CSV rows = %d, want 2001 (header + 2000 defects)", len(csvRows))
+	}
+
+	pdfRR := env.doJSON(http.MethodGet, "/api/defects/export.pdf", "")
+	if pdfRR.Code != http.StatusOK {
+		t.Fatalf("GET export.pdf: %d %s", pdfRR.Code, pdfRR.Body.String())
+	}
+	if got := pdfRR.Header().Get("X-Export-Truncated"); got != "true" {
+		t.Fatalf("PDF X-Export-Truncated = %q, want true", got)
+	}
+	if got := pdfRR.Header().Get("X-Export-Total"); got != "2003" {
+		t.Fatalf("PDF X-Export-Total = %q, want 2003", got)
+	}
+	pdfText := pdfRR.Body.String()
+	for _, want := range []string{"Showing latest", "2000 of 2003"} {
+		if !strings.Contains(pdfText, want) {
+			t.Fatalf("PDF export missing truncation text %q", want)
+		}
+	}
+
+	reportRR := env.doJSON(http.MethodGet, "/reports/print", "")
+	if reportRR.Code != http.StatusOK {
+		t.Fatalf("GET /reports/print: %d %s", reportRR.Code, reportRR.Body.String())
+	}
+	if !strings.Contains(reportRR.Body.String(), "Showing latest 2000 of 2003 matching defects") {
+		t.Fatalf("HTML report missing truncation summary")
+	}
+}
+
+func TestAPIIdempotencyKeyPreventsDuplicates(t *testing.T) {
+	env := newAPIEnv(t)
+
+	doJSONWithIdempotency := func(method, target, body, key string) *httptest.ResponseRecorder {
+		var reader io.Reader
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, "http://example.com"+target, reader)
+		req.Header.Set("Origin", "http://example.com")
+		req.AddCookie(env.cookie)
+		if env.sessionCookie != nil {
+			req.AddCookie(env.sessionCookie)
+		}
+		req.Header.Set("X-CSRF-Token", env.cookie.Value)
+		req.Header.Set("Content-Type", "application/json")
+		if key != "" {
+			req.Header.Set("X-Idempotency-Key", key)
+		}
+		rr := httptest.NewRecorder()
+		env.handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	doMultipartWithIdempotency := func(target, filename string, data []byte, key string) *httptest.ResponseRecorder {
+		var buf bytes.Buffer
+		mw := multipart.NewWriter(&buf)
+		part, err := mw.CreateFormFile("photo", filename)
+		if err != nil {
+			t.Fatalf("CreateFormFile: %v", err)
+		}
+		if _, err := part.Write(data); err != nil {
+			t.Fatalf("write multipart data: %v", err)
+		}
+		if err := mw.Close(); err != nil {
+			t.Fatalf("close multipart writer: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "http://example.com"+target, &buf)
+		req.Header.Set("Content-Type", mw.FormDataContentType())
+		req.Header.Set("Origin", "http://example.com")
+		req.Header.Set("X-CSRF-Token", env.cookie.Value)
+		req.AddCookie(env.cookie)
+		if env.sessionCookie != nil {
+			req.AddCookie(env.sessionCookie)
+		}
+		if key != "" {
+			req.Header.Set("X-Idempotency-Key", key)
+		}
+		rr := httptest.NewRecorder()
+		env.handler.ServeHTTP(rr, req)
+		return rr
+	}
+
+	// 1. Validation error (422) must NOT be cached; a subsequent valid request with the same key succeeds.
+	badRR := doJSONWithIdempotency(http.MethodPost, "/api/defects", `{"title":"","location":"Zone A","priority":"High"}`, "defect-key-1")
+	assertAPIError(t, badRR, http.StatusUnprocessableEntity, "validation_error")
+
+	// 2. Two POST /api/defects calls with the same X-Idempotency-Key return 201 and the same defect ID.
+	defectBody := `{"title":"Cracked slab","location":"Zone A","priority":"High"}`
+	d1 := doJSONWithIdempotency(http.MethodPost, "/api/defects", defectBody, "defect-key-1")
+	if d1.Code != http.StatusCreated {
+		t.Fatalf("first POST /api/defects = %d %s", d1.Code, d1.Body.String())
+	}
+	if got := d1.Header().Get("X-Idempotent-Replay"); got != "" {
+		t.Fatalf("unexpected X-Idempotent-Replay on first call: %q", got)
+	}
+	var resp1 struct {
+		Defect model.Defect `json:"defect"`
+	}
+	if err := json.Unmarshal(d1.Body.Bytes(), &resp1); err != nil {
+		t.Fatalf("unmarshal first defect: %v", err)
+	}
+
+	d2 := doJSONWithIdempotency(http.MethodPost, "/api/defects", defectBody, "defect-key-1")
+	if d2.Code != http.StatusCreated {
+		t.Fatalf("second POST /api/defects = %d %s", d2.Code, d2.Body.String())
+	}
+	if got := d2.Header().Get("X-Idempotent-Replay"); got != "true" {
+		t.Fatalf("X-Idempotent-Replay = %q, want true", got)
+	}
+	if got, want := d2.Header().Get("Location"), d1.Header().Get("Location"); got != want || got == "" {
+		t.Fatalf("replay Location = %q, want %q", got, want)
+	}
+	assertJSONContentType(t, d2)
+	var resp2 struct {
+		Defect model.Defect `json:"defect"`
+	}
+	if err := json.Unmarshal(d2.Body.Bytes(), &resp2); err != nil {
+		t.Fatalf("unmarshal second defect: %v", err)
+	}
+	if resp2.Defect.ID != resp1.Defect.ID {
+		t.Fatalf("replayed defect ID = %d, want %d", resp2.Defect.ID, resp1.Defect.ID)
+	}
+
+	// Verify only 1 defect exists in the project.
+	listRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects: %d %s", listRR.Code, listRR.Body.String())
+	}
+	var listResp struct {
+		Defects    []model.Defect `json:"defects"`
+		TotalCount int            `json:"total_count"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal defect list: %v", err)
+	}
+	if listResp.TotalCount != 1 || len(listResp.Defects) != 1 {
+		t.Fatalf("defect count = %d (len %d), want 1", listResp.TotalCount, len(listResp.Defects))
+	}
+
+	// 3. A different X-Idempotency-Key creates a new defect normally.
+	d3 := doJSONWithIdempotency(http.MethodPost, "/api/defects", `{"title":"Leaking valve","location":"Zone B","priority":"Medium"}`, "defect-key-2")
+	if d3.Code != http.StatusCreated {
+		t.Fatalf("POST /api/defects with new key = %d %s", d3.Code, d3.Body.String())
+	}
+	if got := d3.Header().Get("X-Idempotent-Replay"); got != "" {
+		t.Fatalf("unexpected X-Idempotent-Replay on distinct key: %q", got)
+	}
+	var resp3 struct {
+		Defect model.Defect `json:"defect"`
+	}
+	if err := json.Unmarshal(d3.Body.Bytes(), &resp3); err != nil {
+		t.Fatalf("unmarshal third defect: %v", err)
+	}
+	if resp3.Defect.ID == resp1.Defect.ID {
+		t.Fatalf("distinct idempotency key reused defect ID %d", resp1.Defect.ID)
+	}
+
+	// 4. Two POST /api/defects/{id}/notes calls with the same X-Idempotency-Key return 201 and the same note ID.
+	noteTarget := fmt.Sprintf("/api/defects/%d/notes", resp1.Defect.ID)
+	n1 := doJSONWithIdempotency(http.MethodPost, noteTarget, `{"body":"Checked rebar spacing"}`, "note-key-1")
+	if n1.Code != http.StatusCreated {
+		t.Fatalf("first POST note = %d %s", n1.Code, n1.Body.String())
+	}
+	var noteResp1 struct {
+		Note model.Note `json:"note"`
+	}
+	if err := json.Unmarshal(n1.Body.Bytes(), &noteResp1); err != nil {
+		t.Fatalf("unmarshal first note: %v", err)
+	}
+
+	n2 := doJSONWithIdempotency(http.MethodPost, noteTarget, `{"body":"Checked rebar spacing"}`, "note-key-1")
+	if n2.Code != http.StatusCreated {
+		t.Fatalf("second POST note = %d %s", n2.Code, n2.Body.String())
+	}
+	if got := n2.Header().Get("X-Idempotent-Replay"); got != "true" {
+		t.Fatalf("note X-Idempotent-Replay = %q, want true", got)
+	}
+	var noteResp2 struct {
+		Note model.Note `json:"note"`
+	}
+	if err := json.Unmarshal(n2.Body.Bytes(), &noteResp2); err != nil {
+		t.Fatalf("unmarshal second note: %v", err)
+	}
+	if noteResp2.Note.ID != noteResp1.Note.ID {
+		t.Fatalf("replayed note ID = %d, want %d", noteResp2.Note.ID, noteResp1.Note.ID)
+	}
+
+	notesRR := env.doJSON(http.MethodGet, noteTarget, "")
+	if notesRR.Code != http.StatusOK {
+		t.Fatalf("GET notes = %d %s", notesRR.Code, notesRR.Body.String())
+	}
+	var notesList struct {
+		Notes []model.Note `json:"notes"`
+	}
+	if err := json.Unmarshal(notesRR.Body.Bytes(), &notesList); err != nil {
+		t.Fatalf("unmarshal notes list: %v", err)
+	}
+	if len(notesList.Notes) != 1 {
+		t.Fatalf("notes count = %d, want 1", len(notesList.Notes))
+	}
+
+	// A different X-Idempotency-Key creates a new note normally.
+	n3 := doJSONWithIdempotency(http.MethodPost, noteTarget, `{"body":"Second inspection note"}`, "note-key-2")
+	if n3.Code != http.StatusCreated {
+		t.Fatalf("third POST note with new key = %d %s", n3.Code, n3.Body.String())
+	}
+	var noteResp3 struct {
+		Note model.Note `json:"note"`
+	}
+	if err := json.Unmarshal(n3.Body.Bytes(), &noteResp3); err != nil {
+		t.Fatalf("unmarshal third note: %v", err)
+	}
+	if noteResp3.Note.ID == noteResp1.Note.ID {
+		t.Fatalf("distinct note idempotency key reused note ID %d", noteResp1.Note.ID)
+	}
+
+	// 5. Two POST /api/defects/{id}/photos calls with the same X-Idempotency-Key return 201 and same photo ID.
+	photoTarget := fmt.Sprintf("/api/defects/%d/photos", resp1.Defect.ID)
+	pngBytes := []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1A, '\n', 0x00, 0x00, 0x00, 0x0D}
+	p1 := doMultipartWithIdempotency(photoTarget, "slab.png", pngBytes, "photo-key-1")
+	if p1.Code != http.StatusCreated {
+		t.Fatalf("first POST photo = %d %s", p1.Code, p1.Body.String())
+	}
+	var photoResp1 struct {
+		Photo model.Photo `json:"photo"`
+	}
+	if err := json.Unmarshal(p1.Body.Bytes(), &photoResp1); err != nil {
+		t.Fatalf("unmarshal first photo: %v", err)
+	}
+
+	p2 := doMultipartWithIdempotency(photoTarget, "slab.png", pngBytes, "photo-key-1")
+	if p2.Code != http.StatusCreated {
+		t.Fatalf("second POST photo = %d %s", p2.Code, p2.Body.String())
+	}
+	if got := p2.Header().Get("X-Idempotent-Replay"); got != "true" {
+		t.Fatalf("photo X-Idempotent-Replay = %q, want true", got)
+	}
+	if got, want := p2.Header().Get("Location"), p1.Header().Get("Location"); got != want || got == "" {
+		t.Fatalf("photo replay Location = %q, want %q", got, want)
+	}
+	var photoResp2 struct {
+		Photo model.Photo `json:"photo"`
+	}
+	if err := json.Unmarshal(p2.Body.Bytes(), &photoResp2); err != nil {
+		t.Fatalf("unmarshal second photo: %v", err)
+	}
+	if photoResp2.Photo.ID != photoResp1.Photo.ID {
+		t.Fatalf("replayed photo ID = %d, want %d", photoResp2.Photo.ID, photoResp1.Photo.ID)
+	}
+
+	photosRR := env.doJSON(http.MethodGet, photoTarget, "")
+	if photosRR.Code != http.StatusOK {
+		t.Fatalf("GET photos = %d %s", photosRR.Code, photosRR.Body.String())
+	}
+	var photosList struct {
+		Photos []model.Photo `json:"photos"`
+	}
+	if err := json.Unmarshal(photosRR.Body.Bytes(), &photosList); err != nil {
+		t.Fatalf("unmarshal photos list: %v", err)
+	}
+	if len(photosList.Photos) != 1 {
+		t.Fatalf("photos count = %d, want 1", len(photosList.Photos))
+	}
+
+	// 6. Invalid X-Idempotency-Key (internal whitespace) is ignored and creates records normally without caching.
+	inv1 := doJSONWithIdempotency(http.MethodPost, noteTarget, `{"body":"Invalid key note 1"}`, "bad key")
+	inv2 := doJSONWithIdempotency(http.MethodPost, noteTarget, `{"body":"Invalid key note 2"}`, "bad key")
+	if inv1.Code != http.StatusCreated || inv2.Code != http.StatusCreated {
+		t.Fatalf("invalid key requests failed: %d, %d", inv1.Code, inv2.Code)
+	}
+	if inv2.Header().Get("X-Idempotent-Replay") != "" {
+		t.Fatalf("invalid key should not trigger replay")
+	}
+
+	// 7. POST /api/defects/{id}/status is idempotent and does not duplicate audit/comment notes.
+	beforeNotesRR := env.doJSON(http.MethodGet, noteTarget, "")
+	if beforeNotesRR.Code != http.StatusOK {
+		t.Fatalf("GET notes before status transition = %d %s", beforeNotesRR.Code, beforeNotesRR.Body.String())
+	}
+	var beforeNotes struct {
+		Notes []model.Note `json:"notes"`
+	}
+	if err := json.Unmarshal(beforeNotesRR.Body.Bytes(), &beforeNotes); err != nil {
+		t.Fatalf("unmarshal before notes: %v", err)
+	}
+
+	statusTarget := fmt.Sprintf("/api/defects/%d/status", resp1.Defect.ID)
+	statusBody := `{"status":"In progress","note":"Starting structural repair"}`
+	s1 := doJSONWithIdempotency(http.MethodPost, statusTarget, statusBody, "status-key-1")
+	if s1.Code != http.StatusOK {
+		t.Fatalf("first POST status = %d %s", s1.Code, s1.Body.String())
+	}
+	if got := s1.Header().Get("X-Idempotent-Replay"); got != "" {
+		t.Fatalf("unexpected X-Idempotent-Replay on first status transition: %q", got)
+	}
+
+	s2 := doJSONWithIdempotency(http.MethodPost, statusTarget, statusBody, "status-key-1")
+	if s2.Code != http.StatusOK {
+		t.Fatalf("second POST status = %d %s", s2.Code, s2.Body.String())
+	}
+	if got := s2.Header().Get("X-Idempotent-Replay"); got != "true" {
+		t.Fatalf("status X-Idempotent-Replay = %q, want true", got)
+	}
+	assertJSONContentType(t, s2)
+	if s2.Body.String() != s1.Body.String() {
+		t.Fatalf("replayed status body = %s, want %s", s2.Body.String(), s1.Body.String())
+	}
+
+	afterNotesRR := env.doJSON(http.MethodGet, noteTarget, "")
+	if afterNotesRR.Code != http.StatusOK {
+		t.Fatalf("GET notes after status transition = %d %s", afterNotesRR.Code, afterNotesRR.Body.String())
+	}
+	var afterNotes struct {
+		Notes []model.Note `json:"notes"`
+	}
+	if err := json.Unmarshal(afterNotesRR.Body.Bytes(), &afterNotes); err != nil {
+		t.Fatalf("unmarshal after notes: %v", err)
+	}
+	if len(afterNotes.Notes) != len(beforeNotes.Notes)+2 {
+		t.Fatalf("notes count after replayed status transition = %d, want %d", len(afterNotes.Notes), len(beforeNotes.Notes)+2)
+	}
+
+	// 8. Durability across a fresh NewAPI instance (simulated server restart) backed by the same SQLite DB.
+	defects2 := service.NewWithUploads(env.repo, env.uploadsDir)
+	api2 := NewAPI(defects2, env.authSvc, false)
+	mux2 := http.NewServeMux()
+	api2.RegisterRoutes(mux2)
+	restartedHandler := middleware.Security(middleware.RequireAuth(mux2, env.authSvc, false), "http://example.com")
+
+	// Obtain a fresh CSRF cookie from the restarted middleware stack while reusing the persisted session cookie.
+	csrfReq := httptest.NewRequest(http.MethodGet, "http://example.com/api/auth/me", nil)
+	if env.sessionCookie != nil {
+		csrfReq.AddCookie(env.sessionCookie)
+	}
+	csrfRR := httptest.NewRecorder()
+	restartedHandler.ServeHTTP(csrfRR, csrfReq)
+	var restartCSRF *http.Cookie
+	for _, c := range csrfRR.Result().Cookies() {
+		if c.Name == "siteinspect_csrf" {
+			restartCSRF = c
+		}
+	}
+	if restartCSRF == nil {
+		t.Fatal("expected CSRF cookie from restarted handler")
+	}
+
+	reqRestart := httptest.NewRequest(http.MethodPost, "http://example.com/api/defects", strings.NewReader(defectBody))
+	reqRestart.Header.Set("Origin", "http://example.com")
+	reqRestart.AddCookie(restartCSRF)
+	if env.sessionCookie != nil {
+		reqRestart.AddCookie(env.sessionCookie)
+	}
+	reqRestart.Header.Set("X-CSRF-Token", restartCSRF.Value)
+	reqRestart.Header.Set("Content-Type", "application/json")
+	reqRestart.Header.Set("X-Idempotency-Key", "defect-key-1")
+	rrRestart := httptest.NewRecorder()
+	restartedHandler.ServeHTTP(rrRestart, reqRestart)
+	if rrRestart.Code != http.StatusCreated {
+		t.Fatalf("POST /api/defects after restart = %d %s", rrRestart.Code, rrRestart.Body.String())
+	}
+	if got := rrRestart.Header().Get("X-Idempotent-Replay"); got != "true" {
+		t.Fatalf("restart X-Idempotent-Replay = %q, want true", got)
+	}
+	if got, want := rrRestart.Header().Get("Location"), d1.Header().Get("Location"); got != want || got == "" {
+		t.Fatalf("restart replay Location = %q, want %q", got, want)
+	}
+	var respRestart struct {
+		Defect model.Defect `json:"defect"`
+	}
+	if err := json.Unmarshal(rrRestart.Body.Bytes(), &respRestart); err != nil {
+		t.Fatalf("unmarshal restart defect: %v", err)
+	}
+	if respRestart.Defect.ID != resp1.Defect.ID {
+		t.Fatalf("restart replayed defect ID = %d, want %d", respRestart.Defect.ID, resp1.Defect.ID)
+	}
+
+	listAfterRestartRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if listAfterRestartRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects after restart: %d %s", listAfterRestartRR.Code, listAfterRestartRR.Body.String())
+	}
+	var listAfterRestart struct {
+		TotalCount int `json:"total_count"`
+	}
+	if err := json.Unmarshal(listAfterRestartRR.Body.Bytes(), &listAfterRestart); err != nil {
+		t.Fatalf("unmarshal defect list after restart: %v", err)
+	}
+	if listAfterRestart.TotalCount != 2 {
+		t.Fatalf("defect count after restart replay = %d, want 2", listAfterRestart.TotalCount)
+	}
+}
+
+func TestAPIIdempotencyConcurrentSameKey(t *testing.T) {
+	env := newAPIEnv(t)
+
+	const workers = 6
+	const idemKey = "concurrent-defect-key-1"
+	const defectBody = `{"title":"Concurrent slab crack","location":"Zone C","priority":"High"}`
+
+	start := make(chan struct{})
+	recorders := make([]*httptest.ResponseRecorder, workers)
+
+	var wg sync.WaitGroup
+	wg.Add(workers)
+	for i := 0; i < workers; i++ {
+		go func(idx int) {
+			defer wg.Done()
+			<-start
+
+			req := httptest.NewRequest(http.MethodPost, "http://example.com/api/defects", strings.NewReader(defectBody))
+			req.Header.Set("Origin", "http://example.com")
+			req.AddCookie(env.cookie)
+			if env.sessionCookie != nil {
+				req.AddCookie(env.sessionCookie)
+			}
+			req.Header.Set("X-CSRF-Token", env.cookie.Value)
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("X-Idempotency-Key", idemKey)
+
+			rr := httptest.NewRecorder()
+			env.handler.ServeHTTP(rr, req)
+			recorders[idx] = rr
+		}(i)
+	}
+
+	close(start)
+	wg.Wait()
+
+	var expectedID int
+	var expectedLocation string
+	freshCount := 0
+	replayCount := 0
+
+	for i, rr := range recorders {
+		if rr == nil {
+			t.Fatalf("worker %d produced nil ResponseRecorder", i)
+		}
+		if rr.Code != http.StatusCreated {
+			t.Fatalf("worker %d POST /api/defects = %d %s", i, rr.Code, rr.Body.String())
+		}
+		assertJSONContentType(t, rr)
+
+		var resp struct {
+			Defect model.Defect `json:"defect"`
+		}
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatalf("worker %d unmarshal defect: %v", i, err)
+		}
+		if resp.Defect.ID <= 0 {
+			t.Fatalf("worker %d returned invalid defect ID %d", i, resp.Defect.ID)
+		}
+		loc := rr.Header().Get("Location")
+		if loc == "" {
+			t.Fatalf("worker %d returned empty Location header", i)
+		}
+
+		if i == 0 {
+			expectedID = resp.Defect.ID
+			expectedLocation = loc
+		} else {
+			if resp.Defect.ID != expectedID {
+				t.Fatalf("worker %d defect ID = %d, want %d", i, resp.Defect.ID, expectedID)
+			}
+			if loc != expectedLocation {
+				t.Fatalf("worker %d Location = %q, want %q", i, loc, expectedLocation)
+			}
+		}
+
+		switch replay := rr.Header().Get("X-Idempotent-Replay"); replay {
+		case "":
+			freshCount++
+		case "true":
+			replayCount++
+		default:
+			t.Fatalf("worker %d unexpected X-Idempotent-Replay = %q", i, replay)
+		}
+	}
+
+	if freshCount != 1 || replayCount != workers-1 {
+		t.Fatalf("freshCount=%d replayCount=%d, want freshCount=1 replayCount=%d", freshCount, replayCount, workers-1)
+	}
+
+	listRR := env.doJSON(http.MethodGet, "/api/defects", "")
+	if listRR.Code != http.StatusOK {
+		t.Fatalf("GET /api/defects: %d %s", listRR.Code, listRR.Body.String())
+	}
+	var listResp struct {
+		Defects    []model.Defect `json:"defects"`
+		TotalCount int            `json:"total_count"`
+	}
+	if err := json.Unmarshal(listRR.Body.Bytes(), &listResp); err != nil {
+		t.Fatalf("unmarshal defect list: %v", err)
+	}
+	if listResp.TotalCount != 1 || len(listResp.Defects) != 1 {
+		t.Fatalf("defect count = %d (len %d), want 1", listResp.TotalCount, len(listResp.Defects))
+	}
 }

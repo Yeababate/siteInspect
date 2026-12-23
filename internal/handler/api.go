@@ -13,25 +13,39 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"unicode"
 
 	"siteinspect/internal/auth"
 	"siteinspect/internal/mailer"
 	"siteinspect/internal/model"
 	"siteinspect/internal/pdf"
+	"siteinspect/internal/repository"
 	"siteinspect/internal/service"
 )
 
 type API struct {
-	defects *service.DefectService
-	auth    *service.AuthService
-	mailer  *mailer.Mailer
-	origin  string
-	secure  bool
+	defects     *service.DefectService
+	auth        *service.AuthService
+	mailer      *mailer.Mailer
+	origin      string
+	secure      bool
+	idempotency idempotencyCache
 }
 
 func NewAPI(defects *service.DefectService, authSvc *service.AuthService, secure bool) *API {
-	return &API{defects: defects, auth: authSvc, secure: secure}
+	return &API{
+		defects: defects,
+		auth:    authSvc,
+		secure:  secure,
+		idempotency: idempotencyCache{
+			entries:  make(map[idempotencyCacheKey]idempotencyEntry),
+			inflight: make(map[string]*inflightLock),
+			ttl:      idempotencyTTL,
+			maxSize:  idempotencyMaxEntries,
+		},
+	}
 }
 
 func (a *API) SetMailer(m *mailer.Mailer, origin string) {
@@ -61,17 +75,17 @@ func (a *API) RegisterRoutes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/defects", a.listDefects)
 	mux.HandleFunc("GET /api/defects/export.csv", a.exportCSV)
 	mux.HandleFunc("GET /api/defects/export.pdf", a.exportDefectsPDF)
-	mux.HandleFunc("POST /api/defects", a.createDefect)
+	mux.HandleFunc("POST /api/defects", a.withIdempotency(a.createDefect))
 	mux.HandleFunc("GET /api/defects/{id}", a.getDefect)
 	mux.HandleFunc("PATCH /api/defects/{id}", a.updateDefect)
 	mux.HandleFunc("DELETE /api/defects/{id}", a.deleteDefect)
-	mux.HandleFunc("POST /api/defects/{id}/status", a.transitionDefectStatus)
+	mux.HandleFunc("POST /api/defects/{id}/status", a.withIdempotency(a.transitionDefectStatus))
 	mux.HandleFunc("GET /api/defects/{id}/photos", a.listPhotos)
-	mux.HandleFunc("POST /api/defects/{id}/photos", a.uploadPhoto)
+	mux.HandleFunc("POST /api/defects/{id}/photos", a.withIdempotency(a.uploadPhoto))
 	mux.HandleFunc("GET /api/defects/{id}/photos/{photoId}", a.getPhoto)
 	mux.HandleFunc("DELETE /api/defects/{id}/photos/{photoId}", a.deletePhoto)
 	mux.HandleFunc("GET /api/defects/{id}/notes", a.listNotes)
-	mux.HandleFunc("POST /api/defects/{id}/notes", a.createNote)
+	mux.HandleFunc("POST /api/defects/{id}/notes", a.withIdempotency(a.createNote))
 	mux.HandleFunc("PUT /api/defects/{id}/pin", a.setDefectPin)
 	mux.HandleFunc("GET /api/floor-plans", a.listFloorPlans)
 	mux.HandleFunc("POST /api/floor-plans", a.uploadFloorPlan)
@@ -120,6 +134,28 @@ func parseFilter(r *http.Request) (model.DefectFilter, error) {
 	default:
 		return model.DefectFilter{}, service.ErrInvalidFilter
 	}
+	sortVal := q.Get("sort")
+	switch sortVal {
+	case "", "newest", "oldest", "due_asc", "priority_desc", "status":
+	default:
+		return model.DefectFilter{}, service.ErrInvalidFilter
+	}
+	var limit int
+	if rawLimit := q.Get("limit"); rawLimit != "" {
+		parsed, err := strconv.Atoi(rawLimit)
+		if err != nil || parsed < 1 || parsed > 500 {
+			return model.DefectFilter{}, service.ErrInvalidFilter
+		}
+		limit = parsed
+	}
+	var offset int
+	if rawOffset := q.Get("offset"); rawOffset != "" {
+		parsed, err := strconv.Atoi(rawOffset)
+		if err != nil || parsed < 0 {
+			return model.DefectFilter{}, service.ErrInvalidFilter
+		}
+		offset = parsed
+	}
 	return model.DefectFilter{
 		Status:   q.Get("status"),
 		Priority: q.Get("priority"),
@@ -128,6 +164,9 @@ func parseFilter(r *http.Request) (model.DefectFilter, error) {
 		Assignee: q.Get("assignee"),
 		Overdue:  overdue,
 		Query:    q.Get("q"),
+		Sort:     sortVal,
+		Limit:    limit,
+		Offset:   offset,
 	}, nil
 }
 
@@ -154,6 +193,16 @@ func (a *API) listDefects(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load defects")
 		return
 	}
+	totalCount, err := a.defects.CountFiltered(r.Context(), filter)
+	if errors.Is(err, service.ErrInvalidFilter) {
+		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	if err != nil {
+		slog.Error("count defects failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to load defects")
+		return
+	}
 	summary, err := a.defects.SummaryByProject(r.Context(), activeProject.ID)
 	if err != nil {
 		slog.Error("load summary failed", "error", err)
@@ -172,10 +221,19 @@ func (a *API) listDefects(w http.ResponseWriter, r *http.Request) {
 	if locations == nil {
 		locations = make([]string, 0)
 	}
+	effectiveLimit := filter.Limit
+	if effectiveLimit == 0 {
+		effectiveLimit = 100
+	}
+	hasMore := filter.Offset+len(defects) < totalCount
 	writeJSON(w, http.StatusOK, map[string]any{
-		"defects":   defects,
-		"locations": locations,
-		"summary":   summary,
+		"defects":     defects,
+		"locations":   locations,
+		"summary":     summary,
+		"total_count": totalCount,
+		"limit":       effectiveLimit,
+		"offset":      filter.Offset,
+		"has_more":    hasMore,
 	})
 }
 
@@ -192,6 +250,8 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter.ProjectID = activeProject.ID
+	filter.Limit = -1
+	filter.Offset = 0
 	defects, err := a.defects.ListFiltered(r.Context(), filter)
 	if errors.Is(err, service.ErrInvalidFilter) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -199,6 +259,12 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 	}
 	if err != nil {
 		slog.Error("export defects failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
+	totalCount, err := a.defects.CountFiltered(r.Context(), filter)
+	if err != nil {
+		slog.Error("count export defects failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
 		return
 	}
@@ -244,6 +310,10 @@ func (a *API) exportCSV(w http.ResponseWriter, r *http.Request) {
 
 	w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 	w.Header().Set("Content-Disposition", `attachment; filename="siteinspect-defects.csv"`)
+	if totalCount > len(defects) {
+		w.Header().Set("X-Export-Truncated", "true")
+		w.Header().Set("X-Export-Total", strconv.Itoa(totalCount))
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(buf.Bytes())
@@ -275,6 +345,8 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter.ProjectID = activeProject.ID
+	filter.Limit = -1
+	filter.Offset = 0
 	defects, err := a.defects.ListFiltered(r.Context(), filter)
 	if errors.Is(err, service.ErrInvalidFilter) {
 		writeAPIError(w, http.StatusBadRequest, "bad_request", err.Error())
@@ -285,14 +357,37 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
 		return
 	}
+	totalCount, err := a.defects.CountFiltered(r.Context(), filter)
+	if err != nil {
+		slog.Error("count export pdf defects failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
 	plans, err := a.defects.ListFloorPlansByProject(r.Context(), activeProject.ID)
 	if err != nil {
 		slog.Error("export pdf floor plans failed", "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
 		return
 	}
+	defectIDs := make([]int, len(defects))
+	for i, d := range defects {
+		defectIDs[i] = d.ID
+	}
+	notesByDefect, err := a.defects.ListNotesByDefectIDs(r.Context(), defectIDs)
+	if err != nil {
+		slog.Error("export pdf defect notes failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
+	photosByDefect, err := a.defects.ListPhotosByDefectIDs(r.Context(), defectIDs)
+	if err != nil {
+		slog.Error("export pdf defect photos failed", "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
+		return
+	}
 	const maxPDFEmbedBytes = 20 << 20
 	const maxPDFDefectPhotos = 4
+	const maxTotalPDFPhotoBytes = 64 << 20
 
 	planByID := make(map[int64]model.FloorPlan, len(plans))
 	for _, fp := range plans {
@@ -301,6 +396,7 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 
 	var summary model.Summary
 	summary.Total = len(defects)
+	var totalPhotoBytes int64
 	pinsByPlan := make(map[int64][]model.Defect)
 	items := make([]pdf.DefectItem, 0, len(defects))
 	for _, d := range defects {
@@ -320,24 +416,14 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 		if d.Overdue {
 			summary.Overdue++
 		}
-		notes, err := a.defects.ListNotes(r.Context(), d.ID)
-		if err != nil {
-			slog.Error("export pdf defect notes failed", "defect_id", d.ID, "error", err)
-			writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
-			return
-		}
-		photos, err := a.defects.ListPhotos(r.Context(), d.ID)
-		if err != nil {
-			slog.Error("export pdf defect photos failed", "defect_id", d.ID, "error", err)
-			writeAPIError(w, http.StatusInternalServerError, "internal_error", "Unable to export defects")
-			return
-		}
+		notes := notesByDefect[d.ID]
+		photos := photosByDefect[d.ID]
 		var embeddedPhotos []pdf.EmbeddedImage
 		for _, ph := range photos {
 			if len(embeddedPhotos) >= maxPDFDefectPhotos {
 				break
 			}
-			_, filePath, err := a.defects.GetPhoto(r.Context(), d.ID, ph.ID)
+			filePath, err := a.defects.PhotoFilePath(ph)
 			if err != nil {
 				continue
 			}
@@ -345,10 +431,17 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 			if err != nil || info.IsDir() || info.Size() > maxPDFEmbedBytes {
 				continue
 			}
+			if totalPhotoBytes+info.Size() > maxTotalPDFPhotoBytes {
+				continue
+			}
 			data, err := os.ReadFile(filePath)
 			if err != nil {
 				continue
 			}
+			if totalPhotoBytes+int64(len(data)) > maxTotalPDFPhotoBytes {
+				continue
+			}
+			totalPhotoBytes += int64(len(data))
 			embeddedPhotos = append(embeddedPhotos, pdf.EmbeddedImage{
 				Caption: ph.Filename,
 				Data:    data,
@@ -402,13 +495,18 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 		preparedBy = user.DisplayName
 	}
 
+	filterSummary := buildFilterSummary(filter)
+	if totalCount > len(defects) {
+		filterSummary += fmt.Sprintf(" · Showing latest %d of %d matching defects", len(defects), totalCount)
+	}
+
 	pdfBytes, err := pdf.Generate(pdf.Report{
 		ProjectName:     activeProject.Name,
 		ProjectCode:     activeProject.Code,
 		ProjectLocation: activeProject.Location,
 		PreparedBy:      preparedBy,
-		GeneratedAt:     time.Now().UTC().Format("2006-01-02 15:04 UTC"),
-		FilterSummary:   buildFilterSummary(filter),
+		GeneratedAt:     time.Now().In(resolveReportLocation(r)).Format("2006-01-02 15:04 MST"),
+		FilterSummary:   filterSummary,
 		Summary:         summary,
 		FloorPlans:      floorPlans,
 		Defects:         items,
@@ -422,10 +520,26 @@ func (a *API) exportDefectsPDF(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/pdf")
 	w.Header().Set("Content-Disposition", `attachment; filename="siteinspect-defects.pdf"`)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
+	if totalCount > len(defects) {
+		w.Header().Set("X-Export-Truncated", "true")
+		w.Header().Set("X-Export-Total", strconv.Itoa(totalCount))
+	}
 	w.WriteHeader(http.StatusOK)
 	if r.Method != http.MethodHead {
 		_, _ = w.Write(pdfBytes)
 	}
+}
+
+func resolveReportLocation(r *http.Request) *time.Location {
+	tz := strings.TrimSpace(r.URL.Query().Get("tz"))
+	if tz == "" || strings.EqualFold(tz, "Local") || len(tz) > 64 || strings.IndexFunc(tz, unicode.IsControl) >= 0 {
+		return time.UTC
+	}
+	loc, err := time.LoadLocation(tz)
+	if err != nil || loc == nil {
+		return time.UTC
+	}
+	return loc
 }
 
 func (a *API) createDefect(w http.ResponseWriter, r *http.Request) {
@@ -1124,4 +1238,237 @@ func writeAPIError(w http.ResponseWriter, status int, code, message string) {
 			"message": message,
 		},
 	})
+}
+
+const (
+	idempotencyTTL        = 24 * time.Hour
+	idempotencyMaxEntries = 2000
+	idempotencyMaxKeyLen  = 128
+)
+
+type idempotencyCacheKey struct {
+	userID int64
+	method string
+	path   string
+	key    string
+}
+
+type idempotencyEntry struct {
+	status    int
+	location  string
+	body      []byte
+	expiresAt time.Time
+	seq       uint64
+}
+
+type inflightLock struct {
+	mu   sync.Mutex
+	refs int
+}
+
+type idempotencyCache struct {
+	mu       sync.Mutex
+	entries  map[idempotencyCacheKey]idempotencyEntry
+	inflight map[string]*inflightLock
+	ttl      time.Duration
+	maxSize  int
+	seq      uint64
+}
+
+func (c *idempotencyCache) acquireKey(strKey string) func() {
+	c.mu.Lock()
+	if c.inflight == nil {
+		c.inflight = make(map[string]*inflightLock)
+	}
+	entry := c.inflight[strKey]
+	if entry == nil {
+		entry = &inflightLock{}
+		c.inflight[strKey] = entry
+	}
+	entry.refs++
+	c.mu.Unlock()
+
+	entry.mu.Lock()
+	return func() {
+		entry.mu.Unlock()
+		c.mu.Lock()
+		entry.refs--
+		if entry.refs == 0 {
+			delete(c.inflight, strKey)
+		}
+		c.mu.Unlock()
+	}
+}
+
+func (c *idempotencyCache) get(key idempotencyCacheKey, now time.Time) (idempotencyEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		return idempotencyEntry{}, false
+	}
+	entry, ok := c.entries[key]
+	if !ok {
+		return idempotencyEntry{}, false
+	}
+	if !entry.expiresAt.After(now) {
+		delete(c.entries, key)
+		return idempotencyEntry{}, false
+	}
+	return entry, true
+}
+
+func (c *idempotencyCache) set(key idempotencyCacheKey, entry idempotencyEntry, now time.Time) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.entries == nil {
+		c.entries = make(map[idempotencyCacheKey]idempotencyEntry)
+	}
+	if c.ttl <= 0 {
+		c.ttl = idempotencyTTL
+	}
+	if c.maxSize <= 0 {
+		c.maxSize = idempotencyMaxEntries
+	}
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= c.maxSize {
+		for k, e := range c.entries {
+			if !e.expiresAt.After(now) {
+				delete(c.entries, k)
+			}
+		}
+		for len(c.entries) >= c.maxSize {
+			var oldestKey idempotencyCacheKey
+			var oldestSeq uint64
+			first := true
+			for k, e := range c.entries {
+				if first || e.seq < oldestSeq {
+					oldestKey = k
+					oldestSeq = e.seq
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.seq++
+	entry.seq = c.seq
+	entry.expiresAt = now.Add(c.ttl)
+	c.entries[key] = entry
+}
+
+func parseIdempotencyKey(r *http.Request) (string, bool) {
+	key := strings.TrimSpace(r.Header.Get("X-Idempotency-Key"))
+	if key == "" || len(key) > idempotencyMaxKeyLen {
+		return "", false
+	}
+	for i := 0; i < len(key); i++ {
+		b := key[i]
+		if b < 0x21 || b > 0x7e {
+			return "", false
+		}
+	}
+	return key, true
+}
+
+type idempotencyResponseRecorder struct {
+	w           http.ResponseWriter
+	status      int
+	wroteHeader bool
+	body        bytes.Buffer
+}
+
+func (r *idempotencyResponseRecorder) Header() http.Header {
+	return r.w.Header()
+}
+
+func (r *idempotencyResponseRecorder) WriteHeader(code int) {
+	if r.wroteHeader {
+		return
+	}
+	r.status = code
+	r.wroteHeader = true
+	r.w.WriteHeader(code)
+}
+
+func (r *idempotencyResponseRecorder) Write(p []byte) (int, error) {
+	if !r.wroteHeader {
+		r.WriteHeader(http.StatusOK)
+	}
+	if r.status >= 200 && r.status < 300 {
+		r.body.Write(p)
+	}
+	return r.w.Write(p)
+}
+
+func (r *idempotencyResponseRecorder) Unwrap() http.ResponseWriter {
+	return r.w
+}
+
+func (a *API) withIdempotency(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		key, ok := parseIdempotencyKey(r)
+		if !ok {
+			next(w, r)
+			return
+		}
+		user, ok := auth.UserFromContext(r.Context())
+		if !ok {
+			next(w, r)
+			return
+		}
+		cacheKey := idempotencyCacheKey{
+			userID: user.ID,
+			method: r.Method,
+			path:   r.URL.Path,
+			key:    key,
+		}
+		strKey := fmt.Sprintf("%d:%s:%s:%s", user.ID, r.Method, r.URL.Path, key)
+		release := a.idempotency.acquireKey(strKey)
+		defer release()
+
+		now := time.Now()
+		writeReplay := func(status int, location string, body []byte) {
+			if location != "" {
+				w.Header().Set("Location", location)
+			}
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.Header().Set("X-Idempotent-Replay", "true")
+			w.WriteHeader(status)
+			_, _ = w.Write(body)
+		}
+
+		if rec, hit, err := a.defects.GetIdempotency(r.Context(), strKey, now); err != nil {
+			slog.Warn("idempotency lookup failed", "error", err)
+		} else if hit {
+			writeReplay(rec.Status, rec.Location, rec.Body)
+			return
+		}
+		if entry, hit := a.idempotency.get(cacheKey, now); hit {
+			writeReplay(entry.status, entry.location, entry.body)
+			return
+		}
+
+		rec := &idempotencyResponseRecorder{w: w}
+		next(rec, r)
+		if rec.status >= 200 && rec.status < 300 {
+			doneAt := time.Now()
+			location := w.Header().Get("Location")
+			body := bytes.Clone(rec.body.Bytes())
+			if err := a.defects.SaveIdempotency(r.Context(), strKey, repository.IdempotencyRecord{
+				Status:    rec.status,
+				Location:  location,
+				Body:      body,
+				ExpiresAt: doneAt.Add(idempotencyTTL),
+			}); err != nil {
+				slog.Warn("idempotency save failed", "error", err)
+			}
+			a.idempotency.set(cacheKey, idempotencyEntry{
+				status:   rec.status,
+				location: location,
+				body:     body,
+			}, doneAt)
+		}
+	}
 }

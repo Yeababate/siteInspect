@@ -8,8 +8,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log/slog"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
+	"os"
 	"strings"
 	"sync"
 	"time"
@@ -21,6 +25,134 @@ func Token(r *http.Request) string { token, _ := r.Context().Value(tokenKey{}).(
 
 func isAPIPath(path string) bool {
 	return path == "/api" || strings.HasPrefix(path, "/api/")
+}
+
+func isAuthRateLimitedPath(path string) bool {
+	return path == "/api/auth/login" || path == "/api/auth/forgot-password"
+}
+
+func cacheControlHeader(method, path string) string {
+	if method == http.MethodGet || method == http.MethodHead {
+		if strings.HasPrefix(path, "/static/img/") || strings.HasPrefix(path, "/static/video/") {
+			return "public, max-age=86400"
+		}
+		if strings.HasPrefix(path, "/static/") {
+			return "public, max-age=3600"
+		}
+	}
+	return "no-store"
+}
+
+func clientIP(r *http.Request) string {
+	raw := strings.TrimSpace(r.RemoteAddr)
+	if host, _, err := net.SplitHostPort(raw); err == nil {
+		raw = host
+	}
+	addr, err := netip.ParseAddr(raw)
+	if err != nil {
+		if raw == "" {
+			return "unknown"
+		}
+		return raw
+	}
+	addr = addr.Unmap()
+	if addr.IsLoopback() {
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if parsed, err := netip.ParseAddr(xri); err == nil {
+				return parsed.Unmap().String()
+			}
+		}
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			parts := strings.Split(xff, ",")
+			for i := len(parts) - 1; i >= 0; i-- {
+				candidate := strings.TrimSpace(parts[i])
+				if parsed, err := netip.ParseAddr(candidate); err == nil {
+					parsed = parsed.Unmap()
+					if !parsed.IsLoopback() {
+						return parsed.String()
+					}
+				}
+			}
+		}
+	}
+	return addr.String()
+}
+
+type tokenBucket struct {
+	tokens float64
+	last   time.Time
+}
+
+type ipRateLimiter struct {
+	mu              sync.Mutex
+	rate            float64
+	burst           float64
+	staleAfter      time.Duration
+	cleanupInterval time.Duration
+	maxEntries      int
+	lastCleanup     time.Time
+	buckets         map[string]*tokenBucket
+}
+
+func newIPRateLimiter(rate, burst float64, staleAfter, cleanupInterval time.Duration, maxEntries int) *ipRateLimiter {
+	return &ipRateLimiter{
+		rate:            rate,
+		burst:           burst,
+		staleAfter:      staleAfter,
+		cleanupInterval: cleanupInterval,
+		maxEntries:      maxEntries,
+		lastCleanup:     time.Now(),
+		buckets:         make(map[string]*tokenBucket),
+	}
+}
+
+func (l *ipRateLimiter) allow(ip string, now time.Time) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	if now.Sub(l.lastCleanup) >= l.cleanupInterval || len(l.buckets) >= l.maxEntries {
+		for k, b := range l.buckets {
+			if now.Sub(b.last) > l.staleAfter {
+				delete(l.buckets, k)
+			}
+		}
+		l.lastCleanup = now
+	}
+
+	b, ok := l.buckets[ip]
+	if !ok {
+		if len(l.buckets) >= l.maxEntries {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, existing := range l.buckets {
+				if first || existing.last.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = existing.last
+					first = false
+				}
+			}
+			if !first {
+				delete(l.buckets, oldestKey)
+			}
+		}
+		b = &tokenBucket{tokens: l.burst, last: now}
+		l.buckets[ip] = b
+	}
+
+	if elapsed := now.Sub(b.last).Seconds(); elapsed > 0 {
+		b.tokens += elapsed * l.rate
+		if b.tokens > l.burst {
+			b.tokens = l.burst
+		}
+		b.last = now
+	}
+
+	if b.tokens < 1 {
+		return false
+	}
+	b.tokens--
+	return true
 }
 
 func multipartUploadLimit(method, path string) (int64, bool) {
@@ -52,13 +184,23 @@ func writeError(w http.ResponseWriter, r *http.Request, status int, code, messag
 	http.Error(w, message, status)
 }
 
-// Security is constructed once; its CSRF signing key rotates on server restart.
+// Security is constructed once; its CSRF signing key rotates on server restart
+// unless CSRF_SECRET is set in the environment.
 // All requests pass host checks, browser security headers and logging.
 // Unsafe methods also pass origin, size, rate and CSRF checks.
 func Security(next http.Handler, origin string) http.Handler {
-	key := make([]byte, 32)
-	if _, err := rand.Read(key); err != nil {
-		panic("unable to initialize CSRF signing key")
+	var key []byte
+	if secret := strings.TrimSpace(os.Getenv("CSRF_SECRET")); secret != "" {
+		if len(secret) < 16 {
+			slog.Warn("CSRF_SECRET is shorter than 16 characters; use a 32+ character secret in production")
+		}
+		sum := sha256.Sum256([]byte(secret))
+		key = sum[:]
+	} else {
+		key = make([]byte, 32)
+		if _, err := rand.Read(key); err != nil {
+			panic("unable to initialize CSRF signing key")
+		}
 	}
 	secure := strings.HasPrefix(origin, "https://")
 	host := strings.TrimPrefix(strings.TrimPrefix(origin, "https://"), "http://")
@@ -81,23 +223,8 @@ func Security(next http.Handler, origin string) http.Handler {
 		}
 		return hmac.Equal([]byte(parts[1]), []byte(sign(parts[0])))
 	}
-	var mu sync.Mutex
-	tokens, last := float64(20), time.Now()
-	allowWrite := func() bool {
-		mu.Lock()
-		defer mu.Unlock()
-		now := time.Now()
-		tokens += now.Sub(last).Seconds() // One write per second, burst of 20.
-		if tokens > 20 {
-			tokens = 20
-		}
-		last = now
-		if tokens < 1 {
-			return false
-		}
-		tokens--
-		return true
-	}
+	writeLimiter := newIPRateLimiter(2, 20, 10*time.Minute, time.Minute, 10000)
+	authLimiter := newIPRateLimiter(0.2, 10, 15*time.Minute, time.Minute, 10000)
 	protected := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Host != host {
 			writeError(w, r, http.StatusBadRequest, "bad_request", "Invalid host")
@@ -108,7 +235,16 @@ func Security(next http.Handler, origin string) http.Handler {
 			token = cookie.Value
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead && r.Method != http.MethodOptions {
-			if !allowWrite() {
+			ip := clientIP(r)
+			now := time.Now()
+			if isAuthRateLimitedPath(r.URL.Path) {
+				if !authLimiter.allow(ip, now) {
+					w.Header().Set("Retry-After", "5")
+					writeError(w, r, http.StatusTooManyRequests, "rate_limited", "Too many requests")
+					return
+				}
+			}
+			if !writeLimiter.allow(ip, now) {
 				w.Header().Set("Retry-After", "1")
 				writeError(w, r, http.StatusTooManyRequests, "rate_limited", "Too many requests")
 				return
@@ -169,7 +305,7 @@ func Security(next http.Handler, origin string) http.Handler {
 					return
 				}
 			}
-		} else if token == "" {
+		} else if token == "" && cacheControlHeader(r.Method, r.URL.Path) == "no-store" {
 			random := make([]byte, 32)
 			if _, err := rand.Read(random); err != nil {
 				writeError(w, r, http.StatusInternalServerError, "internal_error", "Unable to initialize form")
@@ -189,7 +325,7 @@ func Security(next http.Handler, origin string) http.Handler {
 		// Referrers are still omitted entirely for cross-origin destinations.
 		w.Header().Set("Referrer-Policy", "same-origin")
 		w.Header().Set("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
-		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Cache-Control", cacheControlHeader(r.Method, r.URL.Path))
 		if secure {
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000")
 		}

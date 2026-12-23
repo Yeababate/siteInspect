@@ -68,6 +68,12 @@ func (r *stubRepo) ListFiltered(_ context.Context, filter model.DefectFilter) ([
 	return make([]model.Defect, 0), nil
 }
 
+func (r *stubRepo) CountFiltered(_ context.Context, filter model.DefectFilter) (int, error) {
+	r.called = true
+	r.lastFilter = filter
+	return len(r.defects), nil
+}
+
 func (r *stubRepo) ListLocations(ctx context.Context) ([]string, error) {
 	return r.ListLocationsByProject(ctx, 0)
 }
@@ -119,6 +125,63 @@ func (r *stubRepo) SummaryByProject(_ context.Context, projectID int64) (model.S
 		total++
 	}
 	return model.Summary{Total: total}, nil
+}
+
+func (r *stubRepo) CountAssignedOpenByProject(_ context.Context, projectID int64, assignees []string) (int, error) {
+	r.called = true
+	want := make(map[string]struct{}, len(assignees))
+	for _, a := range assignees {
+		norm := strings.ToLower(strings.TrimSpace(a))
+		if norm != "" {
+			want[norm] = struct{}{}
+		}
+	}
+	if len(want) == 0 {
+		return 0, nil
+	}
+	count := 0
+	for _, d := range r.defects {
+		if projectID > 0 && d.ProjectID != projectID {
+			continue
+		}
+		if d.Status == "Resolved" {
+			continue
+		}
+		if _, ok := want[strings.ToLower(strings.TrimSpace(d.Assignee))]; ok {
+			count++
+		}
+	}
+	return count, nil
+}
+
+func (r *stubRepo) CategoryBreakdownByProject(_ context.Context, projectID int64) ([]model.CategoryBreakdown, error) {
+	r.called = true
+	byCat := make(map[string]*model.CategoryBreakdown)
+	for _, d := range r.defects {
+		if projectID > 0 && d.ProjectID != projectID {
+			continue
+		}
+		item, ok := byCat[d.Category]
+		if !ok {
+			item = &model.CategoryBreakdown{Category: d.Category}
+			byCat[d.Category] = item
+		}
+		item.TotalCount++
+		if d.Status != "Resolved" {
+			item.OpenCount++
+		}
+	}
+	out := make([]model.CategoryBreakdown, 0, len(byCat))
+	for _, item := range byCat {
+		out = append(out, *item)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].OpenCount != out[j].OpenCount {
+			return out[i].OpenCount > out[j].OpenCount
+		}
+		return out[i].Category < out[j].Category
+	})
+	return out, nil
 }
 
 func (r *stubRepo) Create(_ context.Context, d model.Defect) (int64, error) {
@@ -210,6 +273,24 @@ func (r *stubRepo) ListPhotos(_ context.Context, defectID int) ([]model.Photo, e
 	return out, nil
 }
 
+func (r *stubRepo) ListPhotosByDefectIDs(_ context.Context, defectIDs []int) (map[int][]model.Photo, error) {
+	r.called = true
+	want := make(map[int]struct{}, len(defectIDs))
+	for _, id := range defectIDs {
+		want[id] = struct{}{}
+	}
+	out := make(map[int][]model.Photo)
+	for _, p := range r.photos {
+		if _, ok := want[p.DefectID]; ok {
+			out[p.DefectID] = append(out[p.DefectID], p)
+		}
+	}
+	for k := range out {
+		sort.Slice(out[k], func(i, j int) bool { return out[k][i].ID < out[k][j].ID })
+	}
+	return out, nil
+}
+
 func (r *stubRepo) GetPhoto(_ context.Context, defectID, photoID int) (model.Photo, error) {
 	r.called = true
 	p, ok := r.photos[photoID]
@@ -252,6 +333,21 @@ func (r *stubRepo) ListNotes(_ context.Context, defectID int) ([]model.Note, err
 	for _, n := range r.notes {
 		if n.DefectID == defectID {
 			out = append(out, n)
+		}
+	}
+	return out, nil
+}
+
+func (r *stubRepo) ListNotesByDefectIDs(_ context.Context, defectIDs []int) (map[int][]model.Note, error) {
+	r.called = true
+	want := make(map[int]struct{}, len(defectIDs))
+	for _, id := range defectIDs {
+		want[id] = struct{}{}
+	}
+	out := make(map[int][]model.Note)
+	for _, n := range r.notes {
+		if _, ok := want[n.DefectID]; ok {
+			out[n.DefectID] = append(out[n.DefectID], n)
 		}
 	}
 	return out, nil
@@ -1161,5 +1257,86 @@ func TestServiceFloorPlansUploadPDFImageAndPinning(t *testing.T) {
 	unpinned, err := svc.SetDefectPin(ctx, int(dID), 0, 0.5, 0.5)
 	if err != nil || unpinned.FloorPlanID != 0 || unpinned.PinX != 0 || unpinned.PinY != 0 {
 		t.Fatalf("unpin = (%+v, %v)", unpinned, err)
+	}
+}
+
+func TestServiceSortOffsetAndCountFilteredValidation(t *testing.T) {
+	ctx := context.Background()
+
+	for _, validSort := range []string{"", "newest", "oldest", "due_asc", "priority_desc", "status"} {
+		repo := newStubRepo()
+		svc := New(repo)
+		filter := model.DefectFilter{Sort: validSort, Limit: 25, Offset: 10}
+		if _, err := svc.ListFiltered(ctx, filter); err != nil {
+			t.Fatalf("ListFiltered(sort=%q) unexpected error: %v", validSort, err)
+		}
+		if repo.lastFilter.Sort != validSort || repo.lastFilter.Limit != 25 || repo.lastFilter.Offset != 10 {
+			t.Fatalf("forwarded filter mismatch: %+v", repo.lastFilter)
+		}
+		if _, err := svc.CountFiltered(ctx, filter); err != nil {
+			t.Fatalf("CountFiltered(sort=%q) unexpected error: %v", validSort, err)
+		}
+	}
+
+	for _, bad := range []model.DefectFilter{
+		{Sort: "title_asc"},
+		{Sort: "NEWEST"},
+		{Offset: -1},
+		{Status: "Invalid"},
+	} {
+		repo := newStubRepo()
+		svc := New(repo)
+		if _, err := svc.ListFiltered(ctx, bad); !errors.Is(err, ErrInvalidFilter) {
+			t.Fatalf("ListFiltered(%+v) err = %v, want ErrInvalidFilter", bad, err)
+		}
+		if repo.called {
+			t.Fatalf("repo should not be called on invalid ListFiltered(%+v)", bad)
+		}
+		if _, err := svc.CountFiltered(ctx, bad); !errors.Is(err, ErrInvalidFilter) {
+			t.Fatalf("CountFiltered(%+v) err = %v, want ErrInvalidFilter", bad, err)
+		}
+		if repo.called {
+			t.Fatalf("repo should not be called on invalid CountFiltered(%+v)", bad)
+		}
+	}
+}
+
+func TestServiceBatchPhotosNotesAndPhotoFilePath(t *testing.T) {
+	ctx := context.Background()
+	uploadsDir := filepath.Join(t.TempDir(), "uploads")
+	repo := newStubRepo()
+	svc := NewWithUploads(repo, uploadsDir)
+
+	id1, err := svc.Create(ctx, model.Defect{Title: "Crack", Location: "L1", Priority: "High"})
+	if err != nil {
+		t.Fatalf("Create 1: %v", err)
+	}
+	id2, err := svc.Create(ctx, model.Defect{Title: "Leak", Location: "L2", Priority: "Low"})
+	if err != nil {
+		t.Fatalf("Create 2: %v", err)
+	}
+	pngBytes := makeMinimalPNG(t, 16, 16)
+	ph, err := svc.AddPhoto(ctx, int(id1), "a.png", pngBytes)
+	if err != nil {
+		t.Fatalf("AddPhoto: %v", err)
+	}
+	if _, err := svc.AddNote(ctx, int(id2), "Inspector", "Check valve"); err != nil {
+		t.Fatalf("AddNote: %v", err)
+	}
+
+	photosMap, err := svc.ListPhotosByDefectIDs(ctx, []int{int(id1), int(id2)})
+	if err != nil || len(photosMap[int(id1)]) != 1 || len(photosMap[int(id2)]) != 0 {
+		t.Fatalf("ListPhotosByDefectIDs = (%+v, %v)", photosMap, err)
+	}
+	notesMap, err := svc.ListNotesByDefectIDs(ctx, []int{int(id1), int(id2)})
+	if err != nil || len(notesMap[int(id2)]) != 1 || len(notesMap[int(id1)]) != 0 {
+		t.Fatalf("ListNotesByDefectIDs = (%+v, %v)", notesMap, err)
+	}
+	fp, err := svc.PhotoFilePath(ph)
+	if err != nil || !strings.HasPrefix(fp, uploadsDir) {
+		t.Fatalf("PhotoFilePath = (%q, %v)", fp, err)
+	}
+	if _, err := svc.PhotoFilePath(model.Photo{StorageName: "../evil.png"}); err == nil {
+		t.Fatal("expected error for traversal storage name")
 	}
 }

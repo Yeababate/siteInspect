@@ -412,8 +412,8 @@ func TestMigrationV9AndAuthTokensRepository(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatal(err)
 	}
-	if version != 9 {
-		t.Fatalf("user_version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("user_version = %d, want 10", version)
 	}
 
 	ctx := context.Background()

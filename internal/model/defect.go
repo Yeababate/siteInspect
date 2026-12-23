@@ -42,6 +42,16 @@ type DefectFilter struct {
 	Assignee  string
 	Overdue   bool
 	Query     string
+	Sort      string
+	Limit     int
+	Offset    int
+}
+
+// CategoryBreakdown holds open and total defect counts for a single category.
+type CategoryBreakdown struct {
+	Category   string `json:"category"`
+	OpenCount  int    `json:"open_count"`
+	TotalCount int    `json:"total_count"`
 }
 
 // DefectUpdate holds optional fields for partially updating a defect.

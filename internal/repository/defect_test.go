@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -25,8 +26,8 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 9 {
-		t.Fatalf("user_version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("user_version = %d, want 10", version)
 	}
 
 	cols := testTableColumns(t, repo.db, "defects")
@@ -43,7 +44,7 @@ func TestOpenFreshDatabaseSchemaAndMigration(t *testing.T) {
 		}
 	}
 
-	for _, table := range []string{"defect_photos", "defect_notes", "floor_plans", "projects"} {
+	for _, table := range []string{"defect_photos", "defect_notes", "floor_plans", "projects", "idempotency_keys"} {
 		if !testTableExists(t, repo.db, table) {
 			t.Fatalf("missing table %q", table)
 		}
@@ -88,9 +89,9 @@ INSERT INTO defects (id, title, location, priority, status, created_at) VALUES
 		repo.Close()
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 9 {
+	if version != 10 {
 		repo.Close()
-		t.Fatalf("user_version = %d, want 9", version)
+		t.Fatalf("user_version = %d, want 10", version)
 	}
 
 	ctx := context.Background()
@@ -317,11 +318,29 @@ func TestRepositoryListCapOrderingAndSummary(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListFiltered: %v", err)
 	}
-	if len(listed) != 200 {
-		t.Fatalf("len(listed) = %d, want 200", len(listed))
+	if len(listed) != 100 {
+		t.Fatalf("len(listed) = %d, want 100", len(listed))
 	}
-	if listed[0].ID != 205 || listed[199].ID != 6 {
-		t.Fatalf("expected id DESC 205..6, got first=%d last=%d", listed[0].ID, listed[199].ID)
+	if listed[0].ID != 205 || listed[99].ID != 106 {
+		t.Fatalf("expected id DESC 205..106, got first=%d last=%d", listed[0].ID, listed[99].ID)
+	}
+
+	// List(ctx) keeps 200-item bound for backwards compatibility.
+	legacy, err := repo.List(ctx)
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(legacy) != 200 || legacy[0].ID != 205 || legacy[199].ID != 6 {
+		t.Fatalf("expected List 200 items 205..6, got len=%d first=%d last=%d", len(legacy), legacy[0].ID, legacy[len(legacy)-1].ID)
+	}
+
+	// Limit < 0 returns all matching items up to the 2000 export safety cap.
+	all, err := repo.ListFiltered(ctx, model.DefectFilter{Limit: -1})
+	if err != nil {
+		t.Fatalf("ListFiltered(Limit:-1): %v", err)
+	}
+	if len(all) != 205 || all[0].ID != 205 || all[204].ID != 1 {
+		t.Fatalf("expected all 205 items 205..1, got len=%d", len(all))
 	}
 
 	summary, err := repo.Summary(ctx)
@@ -459,8 +478,8 @@ PRAGMA user_version = 1;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 9 {
-		t.Fatalf("user_version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("user_version = %d, want 10", version)
 	}
 
 	d, err := repo.GetByID(context.Background(), 1)
@@ -789,8 +808,8 @@ PRAGMA user_version = 2;
 	if err := repo.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		t.Fatalf("read user_version: %v", err)
 	}
-	if version != 9 {
-		t.Fatalf("user_version = %d, want 9", version)
+	if version != 10 {
+		t.Fatalf("user_version = %d, want 10", version)
 	}
 
 	if !testTableExists(t, repo.db, "floor_plans") {
@@ -1010,5 +1029,349 @@ func TestRepositoryLocationFilterAndListLocations(t *testing.T) {
 	none, err := repo.ListFiltered(ctx, model.DefectFilter{Location: "Basement"})
 	if err != nil || none == nil || len(none) != 0 {
 		t.Fatalf("non-matching location got (%#v, %v), want empty non-nil slice", none, err)
+	}
+}
+
+func TestOpenEnablesWALModeAndPing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "wal.db")
+	repo, err := Open(path)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	if err := repo.PingContext(context.Background()); err != nil {
+		t.Fatalf("PingContext: %v", err)
+	}
+
+	var mode string
+	if err := repo.db.QueryRow("PRAGMA journal_mode").Scan(&mode); err != nil {
+		t.Fatalf("read journal_mode: %v", err)
+	}
+	if mode != "wal" {
+		t.Fatalf("journal_mode = %q, want %q", mode, "wal")
+	}
+}
+
+func TestRepositoryPaginationSortingAndCountFiltered(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "pagination_sort.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+
+	// Seed 5 defects with varied priorities, statuses, and due dates.
+	d1, err := repo.Create(ctx, model.Defect{Title: "D1", Location: "L1", Priority: "Low", DueDate: "2026-05-10", Category: "General"})
+	if err != nil {
+		t.Fatalf("Create d1: %v", err)
+	}
+	if _, err := repo.Update(ctx, int(d1), model.DefectUpdate{Status: strPtr("Resolved")}); err != nil {
+		t.Fatalf("update d1: %v", err)
+	}
+	d2, err := repo.Create(ctx, model.Defect{Title: "D2", Location: "L1", Priority: "High", DueDate: "", Category: "Safety"})
+	if err != nil {
+		t.Fatalf("Create d2: %v", err)
+	}
+	if _, err := repo.Update(ctx, int(d2), model.DefectUpdate{Status: strPtr("In progress")}); err != nil {
+		t.Fatalf("update d2: %v", err)
+	}
+	d3, err := repo.Create(ctx, model.Defect{Title: "D3", Location: "L1", Priority: "Medium", DueDate: "2026-03-01", Category: "Safety"})
+	if err != nil {
+		t.Fatalf("Create d3: %v", err)
+	}
+	if _, err := repo.Update(ctx, int(d3), model.DefectUpdate{Status: strPtr("Ready for review")}); err != nil {
+		t.Fatalf("update d3: %v", err)
+	}
+	d4, err := repo.Create(ctx, model.Defect{Title: "D4", Location: "L1", Priority: "High", DueDate: "2026-04-01", Category: "Electrical"})
+	if err != nil {
+		t.Fatalf("Create d4: %v", err)
+	}
+	d5, err := repo.Create(ctx, model.Defect{Title: "D5", Location: "L2", Priority: "Medium", DueDate: "", Category: "General"})
+	if err != nil {
+		t.Fatalf("Create d5: %v", err)
+	}
+
+	// CountFiltered matches filter criteria.
+	totalAll, err := repo.CountFiltered(ctx, model.DefectFilter{})
+	if err != nil || totalAll != 5 {
+		t.Fatalf("CountFiltered all = (%d, %v), want 5", totalAll, err)
+	}
+	totalL1, err := repo.CountFiltered(ctx, model.DefectFilter{Location: "l1"})
+	if err != nil || totalL1 != 4 {
+		t.Fatalf("CountFiltered L1 = (%d, %v), want 4", totalL1, err)
+	}
+
+	// Pagination: Limit + Offset.
+	page1, err := repo.ListFiltered(ctx, model.DefectFilter{Sort: "oldest", Limit: 2, Offset: 0})
+	if err != nil || len(page1) != 2 || page1[0].ID != int(d1) || page1[1].ID != int(d2) {
+		t.Fatalf("page1 = (%+v, %v), want [d1, d2]", page1, err)
+	}
+	page2, err := repo.ListFiltered(ctx, model.DefectFilter{Sort: "oldest", Limit: 2, Offset: 2})
+	if err != nil || len(page2) != 2 || page2[0].ID != int(d3) || page2[1].ID != int(d4) {
+		t.Fatalf("page2 = (%+v, %v), want [d3, d4]", page2, err)
+	}
+	page3, err := repo.ListFiltered(ctx, model.DefectFilter{Sort: "oldest", Limit: 2, Offset: 4})
+	if err != nil || len(page3) != 1 || page3[0].ID != int(d5) {
+		t.Fatalf("page3 = (%+v, %v), want [d5]", page3, err)
+	}
+
+	// Sorting modes.
+	checkOrder := func(sortMode string, wantIDs ...int64) {
+		t.Helper()
+		rows, err := repo.ListFiltered(ctx, model.DefectFilter{Sort: sortMode})
+		if err != nil {
+			t.Fatalf("ListFiltered(sort=%q): %v", sortMode, err)
+		}
+		if len(rows) != len(wantIDs) {
+			t.Fatalf("sort=%q len=%d, want %d", sortMode, len(rows), len(wantIDs))
+		}
+		for i, want := range wantIDs {
+			if int64(rows[i].ID) != want {
+				gotIDs := make([]int, len(rows))
+				for j, r := range rows {
+					gotIDs[j] = r.ID
+				}
+				t.Fatalf("sort=%q order=%v, want %v", sortMode, gotIDs, wantIDs)
+			}
+		}
+	}
+	checkOrder("", d5, d4, d3, d2, d1)
+	checkOrder("newest", d5, d4, d3, d2, d1)
+	checkOrder("oldest", d1, d2, d3, d4, d5)
+	checkOrder("due_asc", d3, d4, d1, d5, d2)
+	checkOrder("priority_desc", d4, d2, d5, d3, d1)
+	checkOrder("status", d5, d4, d2, d3, d1)
+
+	// Limit > 500 clamps to 500; negative Limit caps at 2000.
+	for i := 0; i < 510; i++ {
+		if _, err := repo.Create(ctx, model.Defect{Title: "Bulk", Location: "Zone", Priority: "Low"}); err != nil {
+			t.Fatalf("bulk create %d: %v", i, err)
+		}
+	}
+	clamped, err := repo.ListFiltered(ctx, model.DefectFilter{Limit: 999})
+	if err != nil || len(clamped) != 500 {
+		t.Fatalf("Limit 999 returned %d (err %v), want 500", len(clamped), err)
+	}
+	unlimited, err := repo.ListFiltered(ctx, model.DefectFilter{Limit: -1})
+	if err != nil || len(unlimited) != 515 {
+		t.Fatalf("Limit -1 returned %d (err %v), want 515", len(unlimited), err)
+	}
+}
+
+func TestRepositoryBatchPhotosNotesChunkingAndOverviewHelpers(t *testing.T) {
+	repo, err := Open(filepath.Join(t.TempDir(), "batch.db"))
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer repo.Close()
+
+	ctx := context.Background()
+
+	// Empty defectIDs returns empty non-nil maps cleanly.
+	emptyPhotos, err := repo.ListPhotosByDefectIDs(ctx, nil)
+	if err != nil || emptyPhotos == nil || len(emptyPhotos) != 0 {
+		t.Fatalf("empty ListPhotosByDefectIDs = (%#v, %v)", emptyPhotos, err)
+	}
+	emptyNotes, err := repo.ListNotesByDefectIDs(ctx, []int{})
+	if err != nil || emptyNotes == nil || len(emptyNotes) != 0 {
+		t.Fatalf("empty ListNotesByDefectIDs = (%#v, %v)", emptyNotes, err)
+	}
+
+	// Create 450 defects (> 400 batch size) and attach photos/notes across chunk boundaries.
+	ids := make([]int, 0, 450)
+	for i := 0; i < 450; i++ {
+		assignee := ""
+		cat := "General"
+		if i == 0 {
+			assignee = "Alex Inspector"
+			cat = "Safety"
+		} else if i == 449 {
+			assignee = "alex"
+			cat = "Safety"
+		} else if i == 10 {
+			assignee = "Alex Inspector"
+			cat = "Electrical"
+		}
+		id, err := repo.Create(ctx, model.Defect{
+			Title:    fmt.Sprintf("Defect %d", i+1),
+			Location: "Tower A",
+			Priority: "Medium",
+			Category: cat,
+			Assignee: assignee,
+		})
+		if err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		ids = append(ids, int(id))
+		if i == 10 {
+			if _, err := repo.Update(ctx, int(id), model.DefectUpdate{Status: strPtr("Resolved")}); err != nil {
+				t.Fatalf("resolve defect 11: %v", err)
+			}
+		}
+	}
+
+	pFirst, err := repo.CreatePhoto(ctx, model.Photo{
+		DefectID:    ids[0],
+		StorageName: "batch_first_1.jpg",
+		Filename:    "first-1.jpg",
+		ContentType: "image/jpeg",
+		SizeBytes:   123,
+	})
+	if err != nil {
+		t.Fatalf("CreatePhoto first: %v", err)
+	}
+	pLast, err := repo.CreatePhoto(ctx, model.Photo{
+		DefectID:    ids[449],
+		StorageName: "batch_last_1.png",
+		Filename:    "last-1.png",
+		ContentType: "image/png",
+		SizeBytes:   456,
+	})
+	if err != nil {
+		t.Fatalf("CreatePhoto last: %v", err)
+	}
+	nFirst, err := repo.CreateNote(ctx, model.Note{DefectID: ids[0], Kind: "comment", Author: "Alex", Body: "First chunk note"})
+	if err != nil {
+		t.Fatalf("CreateNote first: %v", err)
+	}
+	nLast, err := repo.CreateNote(ctx, model.Note{DefectID: ids[449], Kind: "comment", Author: "Alex", Body: "Second chunk note"})
+	if err != nil {
+		t.Fatalf("CreateNote last: %v", err)
+	}
+
+	photosMap, err := repo.ListPhotosByDefectIDs(ctx, ids)
+	if err != nil {
+		t.Fatalf("ListPhotosByDefectIDs: %v", err)
+	}
+	if len(photosMap[ids[0]]) != 1 || photosMap[ids[0]][0].URL != pFirst.URL {
+		t.Fatalf("first defect batch photo = %+v, want URL %q", photosMap[ids[0]], pFirst.URL)
+	}
+	if len(photosMap[ids[449]]) != 1 || photosMap[ids[449]][0].URL != pLast.URL {
+		t.Fatalf("last defect batch photo = %+v, want URL %q", photosMap[ids[449]], pLast.URL)
+	}
+
+	notesMap, err := repo.ListNotesByDefectIDs(ctx, ids)
+	if err != nil {
+		t.Fatalf("ListNotesByDefectIDs: %v", err)
+	}
+	if len(notesMap[ids[0]]) != 1 || notesMap[ids[0]][0].ID != nFirst.ID {
+		t.Fatalf("first defect batch note = %+v", notesMap[ids[0]])
+	}
+	if len(notesMap[ids[449]]) != 1 || notesMap[ids[449]][0].ID != nLast.ID {
+		t.Fatalf("last defect batch note = %+v", notesMap[ids[449]])
+	}
+
+	// Overview helper queries: CountAssignedOpenByProject & CategoryBreakdownByProject.
+	assignedOpen, err := repo.CountAssignedOpenByProject(ctx, 1, []string{"Alex Inspector", "alex"})
+	if err != nil || assignedOpen != 2 {
+		t.Fatalf("CountAssignedOpenByProject = (%d, %v), want 2", assignedOpen, err)
+	}
+	breakdown, err := repo.CategoryBreakdownByProject(ctx, 1)
+	if err != nil || len(breakdown) != 3 {
+		t.Fatalf("CategoryBreakdownByProject = (%+v, %v), want 3 categories", breakdown, err)
+	}
+	if breakdown[0].Category != "General" || breakdown[0].OpenCount != 447 || breakdown[0].TotalCount != 447 {
+		t.Fatalf("unexpected top category breakdown: %+v", breakdown[0])
+	}
+	if breakdown[1].Category != "Safety" || breakdown[1].OpenCount != 2 || breakdown[1].TotalCount != 2 {
+		t.Fatalf("unexpected Safety breakdown: %+v", breakdown[1])
+	}
+	if breakdown[2].Category != "Electrical" || breakdown[2].OpenCount != 0 || breakdown[2].TotalCount != 1 {
+		t.Fatalf("unexpected Electrical breakdown: %+v", breakdown[2])
+	}
+}
+
+func TestSQLiteIdempotencyPersistenceAndExpiry(t *testing.T) {
+	dbPath := filepath.Join(t.TempDir(), "idempotency.db")
+	repo, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+
+	ctx := context.Background()
+	now := time.Now().UTC()
+	activeKey := "1:POST:/api/defects:active-key"
+	expiredKey := "1:POST:/api/defects:expired-key"
+
+	if err := repo.SaveIdempotency(ctx, expiredKey, IdempotencyRecord{
+		Status:    201,
+		Location:  "/api/defects/99",
+		Body:      []byte(`{"defect":{"id":99}}`),
+		ExpiresAt: now.Add(-time.Minute),
+	}); err != nil {
+		repo.Close()
+		t.Fatalf("SaveIdempotency expired: %v", err)
+	}
+
+	if err := repo.SaveIdempotency(ctx, activeKey, IdempotencyRecord{
+		Status:    201,
+		Location:  "/api/defects/1",
+		Body:      []byte(`{"defect":{"id":1}}`),
+		ExpiresAt: now.Add(24 * time.Hour),
+	}); err != nil {
+		repo.Close()
+		t.Fatalf("SaveIdempotency active: %v", err)
+	}
+
+	// Opportunistic pruning during the second SaveIdempotency should have removed expiredKey.
+	var expiredCount int
+	if err := repo.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM idempotency_keys WHERE cache_key = ?`, expiredKey).Scan(&expiredCount); err != nil {
+		repo.Close()
+		t.Fatalf("count pruned key: %v", err)
+	}
+	if expiredCount != 0 {
+		repo.Close()
+		t.Fatalf("expired key count after opportunistic prune = %d, want 0", expiredCount)
+	}
+
+	// Save another key that is valid now, then check expiry with a future `now` after reopen.
+	shortKey := "1:POST:/api/defects:short-key"
+	if err := repo.SaveIdempotency(ctx, shortKey, IdempotencyRecord{
+		Status:    200,
+		Location:  "",
+		Body:      []byte(`{"ok":true}`),
+		ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		repo.Close()
+		t.Fatalf("SaveIdempotency short: %v", err)
+	}
+
+	if err := repo.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+
+	reopened, err := Open(dbPath)
+	if err != nil {
+		t.Fatalf("reopen Open: %v", err)
+	}
+	defer reopened.Close()
+
+	rec, hit, err := reopened.GetIdempotency(ctx, activeKey, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("GetIdempotency active: %v", err)
+	}
+	if !hit {
+		t.Fatal("expected active key hit after reopen")
+	}
+	if rec.Status != 201 || rec.Location != "/api/defects/1" || string(rec.Body) != `{"defect":{"id":1}}` {
+		t.Fatalf("unexpected persisted record: %+v", rec)
+	}
+
+	// Querying shortKey past its expiration deletes it and returns a miss.
+	_, hit, err = reopened.GetIdempotency(ctx, shortKey, now.Add(2*time.Hour))
+	if err != nil {
+		t.Fatalf("GetIdempotency expired: %v", err)
+	}
+	if hit {
+		t.Fatal("expected expired shortKey to miss")
+	}
+	var remaining int
+	if err := reopened.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM idempotency_keys WHERE cache_key = ?`, shortKey).Scan(&remaining); err != nil {
+		t.Fatalf("count deleted shortKey: %v", err)
+	}
+	if remaining != 0 {
+		t.Fatalf("expired shortKey still in table (%d rows), want 0", remaining)
 	}
 }
