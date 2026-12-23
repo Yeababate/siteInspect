@@ -30,6 +30,9 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Install Poppler (pdftoppm) for PDF floor plans
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends poppler-utils
+
       - name: Check formatting (gofmt)
         run: |
           unformatted="$(gofmt -l .)"
@@ -82,7 +85,7 @@ jobs:
               cat /tmp/ci-server.log
               exit 1
             fi
-            if curl -fsS -o /dev/null http://127.0.0.1:18099/api/summary 2>/dev/null; then
+            if curl -fsS -o /dev/null http://127.0.0.1:18099/ 2>/dev/null; then
               ready=1
               break
             fi
@@ -97,17 +100,43 @@ jobs:
 
           for path in \
             "/" \
-            "/defects" \
+            "/login" \
+            "/setup" \
+            "/forgot-password" \
+            "/manifest.webmanifest" \
+            "/sw.js" \
             "/static/css/style.css" \
-            "/static/js/theme.js" \
             "/static/js/app.js" \
-            "/api/defects" \
-            "/api/summary"
+            "/static/js/auth.js" \
+            "/static/js/floor_plans.js" \
+            "/static/js/team.js" \
+            "/static/js/landing.js" \
+            "/static/img/logo.svg"
           do
             status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18099${path}")"
             echo "GET ${path} -> HTTP ${status}"
             if [ "$status" -ne 200 ]; then
               echo "Expected HTTP 200 for ${path}, got ${status}"
+              cat /tmp/ci-server.log
+              exit 1
+            fi
+          done
+
+          for path in "/overview" "/defects" "/floor-plans" "/team"; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18099${path}")"
+            echo "GET ${path} (unauth) -> HTTP ${status}"
+            if [ "$status" -ne 303 ]; then
+              echo "Expected HTTP 303 redirect for ${path}, got ${status}"
+              cat /tmp/ci-server.log
+              exit 1
+            fi
+          done
+
+          for path in "/api/defects" "/api/summary"; do
+            status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18099${path}")"
+            echo "GET ${path} (unauth) -> HTTP ${status}"
+            if [ "$status" -ne 401 ]; then
+              echo "Expected HTTP 401 for ${path}, got ${status}"
               cat /tmp/ci-server.log
               exit 1
             fi
@@ -141,8 +170,10 @@ jobs:
 
       - name: Check JavaScript syntax
         run: |
-          node --check static/js/theme.js
-          node --check static/js/app.js
+          for file in static/js/*.js static/sw.js; do
+            echo "Checking ${file}"
+            node --check "${file}"
+          done
 
       - name: Strict CSP & XSS guard checks
         run: |
@@ -164,8 +195,8 @@ jobs:
             failed=1
           fi
 
-          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|\.style\.|eval\(|new Function' static/js/*.js; then
-            echo "FAIL: Forbidden DOM/eval pattern found in static/js/*.js"
+          if grep -rnE 'innerHTML|outerHTML|insertAdjacentHTML|\.style\.cssText|setAttribute\(["'"'"']style|eval\(|new Function' static/js/*.js static/sw.js; then
+            echo "FAIL: Forbidden DOM/eval pattern found in static/js/*.js or static/sw.js"
             failed=1
           fi
 

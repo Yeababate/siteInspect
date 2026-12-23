@@ -46,12 +46,12 @@ type DefectFilter struct {
 
 // DefectUpdate holds optional fields for partially updating a defect.
 type DefectUpdate struct {
-	Title       *string `json:"title"`
-	Location    *string `json:"location"`
-	Description *string `json:"description"`
-	Category    *string `json:"category"`
-	Priority    *string `json:"priority"`
-	Status      *string `json:"status"`
+	Title       *string  `json:"title"`
+	Location    *string  `json:"location"`
+	Description *string  `json:"description"`
+	Category    *string  `json:"category"`
+	Priority    *string  `json:"priority"`
+	Status      *string  `json:"status"`
 	Assignee    *string  `json:"assignee"`
 	DueDate     *string  `json:"due_date"`
 	FloorPlanID *int64   `json:"floor_plan_id"`
