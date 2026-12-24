@@ -40,6 +40,9 @@
       } catch (_) {
         // Redirect to login even if the network request fails.
       } finally {
+        if (window.SiteInspect && typeof window.SiteInspect.clearDeviceData === 'function') {
+          window.SiteInspect.clearDeviceData();
+        }
         window.location.assign('/login');
       }
     });
@@ -393,6 +396,10 @@
   // 6. Shared Project Switcher & New Project Dialog (#project-switcher)
   // ---------------------------------------------------------------------------
   function showToastMessage(message, isError) {
+    if (window.SiteInspect && typeof window.SiteInspect.showToast === 'function') {
+      window.SiteInspect.showToast(message, isError ? 'error' : 'success');
+      return;
+    }
     const region = document.getElementById('toast-region');
     if (!region) return;
     const toast = document.createElement('div');
@@ -1203,6 +1210,9 @@
     wirePasswordToggles(document);
     initSidebar();
     initChangePassword();
+    if (window.SiteInspect && typeof window.SiteInspect.initNetworkBanner === 'function') {
+      window.SiteInspect.initNetworkBanner();
+    }
   }
 
   if (document.readyState === 'loading') {
@@ -1213,7 +1223,19 @@
 
   if ('serviceWorker' in navigator) {
     window.addEventListener('load', () => {
-      navigator.serviceWorker.register('/sw.js').catch(() => {});
+      navigator.serviceWorker.register('/sw.js').then((reg) => {
+        if (window.SiteInspect) {
+          window.SiteInspect.swStatus = { state: 'registered', scope: reg.scope };
+        }
+      }).catch((err) => {
+        console.warn('SiteInspect service worker registration failed:', err);
+        if (window.SiteInspect) {
+          window.SiteInspect.swStatus = {
+            state: 'failed',
+            error: String((err && err.message) || err),
+          };
+        }
+      });
     });
   }
 })();

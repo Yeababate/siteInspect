@@ -1,16 +1,21 @@
-const CACHE_NAME = 'siteinspect-shell-v1';
+const CACHE_NAME = 'siteinspect-shell-v3';
 const SHELL_ASSETS = [
   '/static/css/style.css',
+  '/static/js/common.js',
   '/static/js/app.js',
   '/static/js/auth.js',
   '/static/js/floor_plans.js',
   '/static/js/team.js',
+  '/static/js/report.js',
   '/static/img/logo.svg',
+  '/static/img/icon-192.png',
+  '/static/img/icon-512.png',
+  '/static/offline.html',
   '/manifest.webmanifest',
 ];
 
 function isStaticShellAsset(pathname) {
-  if (pathname === '/manifest.webmanifest') {
+  if (pathname === '/manifest.webmanifest' || pathname === '/static/offline.html') {
     return true;
   }
   return (
@@ -57,7 +62,30 @@ self.addEventListener('fetch', (event) => {
     return;
   }
 
-  if (url.origin !== self.location.origin || !isStaticShellAsset(url.pathname)) {
+  if (url.origin !== self.location.origin) {
+    return;
+  }
+
+  // Network-only for app HTML navigations (never cache authenticated pages)
+  // with offline fallback to the cached shell page.
+  if (request.mode === 'navigate' && !url.pathname.startsWith('/api/') && !url.pathname.startsWith('/static/')) {
+    event.respondWith(
+      fetch(request).catch(() =>
+        caches.match('/static/offline.html').then(
+          (cached) =>
+            cached ||
+            new Response('You are offline.', {
+              status: 503,
+              statusText: 'Service Unavailable',
+              headers: { 'Content-Type': 'text/plain; charset=utf-8' },
+            })
+        )
+      )
+    );
+    return;
+  }
+
+  if (!isStaticShellAsset(url.pathname)) {
     return;
   }
 
