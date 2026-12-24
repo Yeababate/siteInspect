@@ -7,10 +7,10 @@ SiteInspect is a Go field-inspection and defect-tracking application backed by S
 - **Public landing page (`/`)**: Product overview and entry point that links to workspace login or initial setup.
 - **4-role RBAC**: Role-based access control supporting `admin`, `inspector`, `contractor`, and `viewer` accounts.
 - **Team onboarding & password recovery (`/team`, `/setup`, `/login`, `/invite`, `/forgot-password`, `/reset-password`)**: First-run admin setup, single-use expiring email invite tokens, and self-service SMTP password resets.
-- **Inspection overview, defect register & focused print view (`/overview`, `/defects`, `/reports/print`)**: Project switching, status transitions, inspection notes, photo attachments, and filtered reporting.
-- **Interactive floor plan pinning (`/floor-plans`)**: Upload image or PDF floor plans (PDF first-page rendering via `/usr/bin/pdftoppm` from `poppler-utils`) and pin defect locations directly on plans.
-- **Pure-Go PDF & CSV exports (`/api/defects/export.pdf`, `/api/defects/export.csv`)**: Generates formatted PDF reports in pure Go with embedded defect photos and pinned floor plan maps, plus CSV exports.
-- **Mobile PWA & camera capture (`/manifest.webmanifest`, `/sw.js`)**: Installable web app manifest, service worker, and rear-camera photo capture (`capture="environment"`) directly from defect forms.
+- **Inspection overview, defect register & focused print view (`/overview`, `/defects`, `/reports/print`)**: Project switching, clickable KPI shortcuts, status transitions, sorting and pagination (`limit`/`offset`), inspection notes, photo attachments with live upload progress, and filtered reporting.
+- **Interactive floor plan pinning (`/floor-plans`)**: Upload image or PDF floor plans (PDF first-page rendering via `/usr/bin/pdftoppm` from `poppler-utils`), pin new or existing defects directly on plans, and navigate/pin via pointer, touch pinch-zoom, or keyboard crosshair.
+- **Pure-Go PDF & CSV exports (`/api/defects/export.pdf`, `/api/defects/export.csv`)**: Generates formatted PDF reports in pure Go with batch-loaded defect photos and pinned floor plan maps, plus CSV exports.
+- **Online-first Mobile PWA & camera capture (`/manifest.webmanifest`, `/sw.js`, `/static/offline.html`)**: Installable web app manifest (SVG + PNG 192/512 + Apple Touch Icon), cached static shell with offline fallback page, live online/offline status banner, local `localStorage` draft preservation for unsent forms/notes, and rear-camera photo capture (`capture="environment"`). Records and uploads require connectivity to sync to the server.
 
 ## Local Development Quick Start
 

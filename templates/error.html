@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="color-scheme" content="light">
+    <meta name="theme-color" content="#6100fe">
+    <title>{{.Status}} {{.Title}} — SiteInspect</title>
+    <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="stylesheet" href="/static/css/style.css">
+  </head>
+  <body>
+    <main class="auth-shell">
+      <section class="auth-card" aria-labelledby="error-heading">
+        <div class="auth-header">
+          <a class="brand" href="/" aria-label="SiteInspect home">
+            <span class="brand-mark" aria-hidden="true">
+              <img src="/static/img/logo.svg" alt="" width="36" height="36">
+            </span>
+            <span class="brand-name">SiteInspect</span>
+          </a>
+          <span class="badge" data-priority="High">HTTP {{.Status}}</span>
+        </div>
+
+        <div class="auth-copy">
+          <h1 id="error-heading">{{.Title}}</h1>
+          <p class="intro">{{.Message}}</p>
+        </div>
+
+        <div class="form-actions">
+          <a class="button" href="{{.ActionURL}}">{{.ActionLabel}} <span aria-hidden="true">→</span></a>
+        </div>
+
+        <p class="auth-footer-link"><a href="/">← Back to SiteInspect</a></p>
+      </section>
+    </main>
+  </body>
+</html>

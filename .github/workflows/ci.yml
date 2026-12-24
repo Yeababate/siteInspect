@@ -100,6 +100,7 @@ jobs:
 
           for path in \
             "/" \
+            "/healthz" \
             "/login" \
             "/setup" \
             "/forgot-password" \
@@ -121,6 +122,15 @@ jobs:
               exit 1
             fi
           done
+
+          health_body="$(curl -fsS http://127.0.0.1:18099/healthz)"
+          echo "GET /healthz body -> ${health_body}"
+          if ! printf '%s' "$health_body" | grep -q '"status":"ok"'; then
+            echo "Expected /healthz to return status ok, got: ${health_body}"
+            cat /tmp/ci-server.log
+            exit 1
+          fi
+          ./bin/siteinspect -healthcheck -healthcheck-url http://127.0.0.1:18099/healthz
 
           for path in "/overview" "/defects" "/floor-plans" "/team"; do
             status="$(curl -sS -o /dev/null -w '%{http_code}' "http://127.0.0.1:18099${path}")"

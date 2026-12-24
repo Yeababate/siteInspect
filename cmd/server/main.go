@@ -2,18 +2,24 @@ package main
 
 import (
 	"bufio"
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"flag"
 	"fmt"
+	"html/template"
 	"log/slog"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+	_ "time/tzdata"
 
 	"siteinspect/internal/handler"
 	"siteinspect/internal/mailer"
@@ -23,6 +29,16 @@ import (
 )
 
 func main() {
+	healthcheck := flag.Bool("healthcheck", false, "probe the local /healthz endpoint and exit")
+	healthcheckURL := flag.String("healthcheck-url", "http://127.0.0.1:8080/healthz", "URL to probe when -healthcheck is set")
+	flag.Parse()
+	if *healthcheck {
+		if err := runHealthcheck(*healthcheckURL); err != nil {
+			fmt.Fprintf(os.Stderr, "healthcheck failed: %v\n", err)
+			os.Exit(1)
+		}
+		return
+	}
 	slog.SetDefault(slog.New(slog.NewJSONHandler(os.Stdout, nil)))
 	if err := run(); err != nil {
 		slog.Error("server failed", "error", err)
@@ -58,10 +74,17 @@ func run() error {
 		Password: os.Getenv("SMTP_PASS"),
 		From:     os.Getenv("SMTP_FROM"),
 	})
+	if !isLoopbackOrigin(origin) && !mailClient.Enabled() {
+		slog.Warn("SMTP is not configured; password-reset and invite emails are disabled until SMTP_HOST and SMTP_FROM are set", "origin", origin)
+	}
 	secure := strings.HasPrefix(origin, "https://")
 	pages, err := handler.NewWithSecure(defects, "templates", secure)
 	if err != nil {
 		return fmt.Errorf("load templates: %w", err)
+	}
+	errorTmpl, err := template.ParseFiles("templates/error.html")
+	if err != nil {
+		return fmt.Errorf("load error template: %w", err)
 	}
 	pages.SetAuthService(authSvc)
 	pages.SetMailer(mailClient)
@@ -81,49 +104,15 @@ func run() error {
 	api := handler.NewAPI(defects, authSvc, secure)
 	api.SetMailer(mailClient, origin)
 	api.RegisterRoutes(mux)
-	// Explicit assets avoid directory listings and unintended file exposure.
-	mux.HandleFunc("GET /static/css/style.css", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/css/style.css")
-	})
-	mux.HandleFunc("GET /static/js/app.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/app.js")
-	})
-	mux.HandleFunc("GET /static/js/floor_plans.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/floor_plans.js")
-	})
-	mux.HandleFunc("GET /static/js/auth.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/auth.js")
-	})
-	mux.HandleFunc("GET /static/js/team.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/team.js")
-	})
-	mux.HandleFunc("GET /static/js/report.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/report.js")
-	})
-	mux.HandleFunc("GET /static/js/landing.js", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/js/landing.js")
-	})
-	mux.HandleFunc("GET /static/img/logo.svg", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/img/logo.svg")
-	})
-	mux.HandleFunc("GET /static/video/hero.mp4", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/video/hero.mp4")
-	})
-	mux.HandleFunc("GET /static/img/hero-poster.avif", func(w http.ResponseWriter, r *http.Request) {
-		http.ServeFile(w, r, "static/img/hero-poster.avif")
-	})
-	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
-		http.ServeFile(w, r, "static/manifest.json")
-	})
-	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
-		w.Header().Set("Service-Worker-Allowed", "/")
-		http.ServeFile(w, r, "static/sw.js")
-	})
+	registerStaticRoutes(mux, ".")
+	mux.HandleFunc("/", notFoundHandler(errorTmpl))
+	appHandler := middleware.Security(middleware.RequireAuth(mux, authSvc, secure), origin)
+	rootMux := http.NewServeMux()
+	rootMux.HandleFunc("GET /healthz", healthzHandler(repo))
+	rootMux.Handle("/", appHandler)
 	server := &http.Server{
 		Addr:              addr,
-		Handler:           middleware.Security(middleware.RequireAuth(mux, authSvc, secure), origin),
+		Handler:           rootMux,
 		ErrorLog:          slog.NewLogLogger(slog.Default().Handler(), slog.LevelError),
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       15 * time.Second,
@@ -137,6 +126,7 @@ func run() error {
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	prunerDone := startSessionPruner(ctx, repo, time.Hour)
 	finished := make(chan struct{})
 	go func() {
 		defer close(finished)
@@ -152,11 +142,46 @@ func run() error {
 	err = server.Serve(listener)
 	stop()
 	<-finished
+	<-prunerDone
 	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	slog.Info("server stopped")
 	return nil
+}
+
+func registerStaticRoutes(mux *http.ServeMux, rootDir string) {
+	serveStatic := func(route, relPath string) {
+		filePath := filepath.Join(rootDir, filepath.FromSlash(relPath))
+		mux.HandleFunc("GET "+route, func(w http.ResponseWriter, r *http.Request) {
+			http.ServeFile(w, r, filePath)
+		})
+	}
+	// Explicit assets avoid directory listings and unintended file exposure.
+	serveStatic("/static/css/style.css", "static/css/style.css")
+	serveStatic("/static/js/common.js", "static/js/common.js")
+	serveStatic("/static/js/app.js", "static/js/app.js")
+	serveStatic("/static/js/floor_plans.js", "static/js/floor_plans.js")
+	serveStatic("/static/js/auth.js", "static/js/auth.js")
+	serveStatic("/static/js/team.js", "static/js/team.js")
+	serveStatic("/static/js/report.js", "static/js/report.js")
+	serveStatic("/static/js/landing.js", "static/js/landing.js")
+	serveStatic("/static/img/logo.svg", "static/img/logo.svg")
+	serveStatic("/static/img/icon-192.png", "static/img/icon-192.png")
+	serveStatic("/static/img/icon-512.png", "static/img/icon-512.png")
+	serveStatic("/static/img/apple-touch-icon.png", "static/img/apple-touch-icon.png")
+	serveStatic("/static/video/hero.mp4", "static/video/hero.mp4")
+	serveStatic("/static/img/hero-poster.avif", "static/img/hero-poster.avif")
+	serveStatic("/static/offline.html", "static/offline.html")
+	mux.HandleFunc("GET /manifest.webmanifest", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/manifest+json; charset=utf-8")
+		http.ServeFile(w, r, filepath.Join(rootDir, "static", "manifest.json"))
+	})
+	mux.HandleFunc("GET /sw.js", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+		w.Header().Set("Service-Worker-Allowed", "/")
+		http.ServeFile(w, r, filepath.Join(rootDir, "static", "sw.js"))
+	})
 }
 
 func env(key, fallback string) string {
@@ -226,4 +251,122 @@ func validateConfig(addr, origin, password string) error {
 		return errors.New("HTTP development SITE_ORIGIN must match ADDR")
 	}
 	return nil
+}
+
+type pinger interface {
+	PingContext(ctx context.Context) error
+}
+
+func healthzHandler(db pinger) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := db.PingContext(ctx); err != nil {
+			slog.Warn("healthz database ping failed", "error", err)
+			w.WriteHeader(http.StatusServiceUnavailable)
+			_, _ = w.Write([]byte(`{"status":"error"}` + "\n"))
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"status":"ok"}` + "\n"))
+	}
+}
+
+func runHealthcheck(target string) error {
+	client := &http.Client{Timeout: 3 * time.Second}
+	resp, err := client.Get(target)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("unexpected status %d", resp.StatusCode)
+	}
+	return nil
+}
+
+type sessionPruner interface {
+	DeleteExpiredSessions(ctx context.Context, now time.Time) error
+}
+
+func startSessionPruner(ctx context.Context, pruner sessionPruner, interval time.Duration) <-chan struct{} {
+	done := make(chan struct{})
+	prune := func() {
+		pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		defer cancel()
+		if err := pruner.DeleteExpiredSessions(pruneCtx, time.Now().UTC()); err != nil && !errors.Is(err, context.Canceled) {
+			slog.Error("prune expired sessions failed", "error", err)
+		}
+	}
+	go func() {
+		defer close(done)
+		prune()
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				prune()
+			}
+		}
+	}()
+	return done
+}
+
+func isLoopbackOrigin(origin string) bool {
+	u, err := url.Parse(origin)
+	if err != nil {
+		return false
+	}
+	host := strings.ToLower(u.Hostname())
+	if host == "localhost" {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+type errorPageData struct {
+	Status      int
+	Title       string
+	Message     string
+	ActionURL   string
+	ActionLabel string
+}
+
+func notFoundHandler(tmpl *template.Template) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/api" || strings.HasPrefix(r.URL.Path, "/api/") {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "not_found",
+					"message": "Not found",
+				},
+			})
+			return
+		}
+		var buf bytes.Buffer
+		data := errorPageData{
+			Status:      http.StatusNotFound,
+			Title:       "Page not found",
+			Message:     "The page you requested does not exist or may have been moved.",
+			ActionURL:   "/overview",
+			ActionLabel: "Go to overview",
+		}
+		if tmpl == nil || tmpl.Execute(&buf, data) != nil {
+			http.Error(w, "404 page not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write(buf.Bytes())
+	}
 }
