@@ -10,7 +10,9 @@
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>Floor plans — SiteInspect</title>
     <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/common.js" defer></script>
     <script src="/static/js/auth.js" defer></script>
     <script src="/static/js/floor_plans.js" defer></script>
   </head>
@@ -19,64 +21,10 @@
 
     <main class="wrap fp-page">
       <div class="register-heading fp-page-heading">
-        <div>
+        <div class="page-title-group">
           <h1>Floor plans</h1>
-          <p class="intro">Upload architectural drawings (PDF or image) and pin site defects directly to their exact locations.</p>
         </div>
-        {{if .IsInspector}}<button type="button" id="fp-toggle-upload" class="button" aria-expanded="false" aria-controls="fp-upload-panel"><span aria-hidden="true">+</span> Upload floor plan</button>{{end}}
-      </div>
-
-      {{if .IsInspector}}
-      <section id="fp-upload-panel" class="report report-panel fp-upload-panel is-collapsed" aria-labelledby="fp-upload-heading">
-        <div class="fp-upload-header">
-          <div>
-            <h2 id="fp-upload-heading">Upload a floor plan</h2>
-            <p class="note">Supports PDF (page 1 rendered automatically), PNG, JPEG, or WebP.</p>
-          </div>
-          <button type="button" id="fp-upload-close" class="icon-button" aria-label="Close upload form">×</button>
-        </div>
-        <p id="fp-upload-error" class="form-error is-hidden" role="alert"></p>
-        <form id="fp-upload-form">
-          <div class="form-grid">
-            <div class="field">
-              <label for="fp-name">Plan name</label>
-              <input id="fp-name" name="name" maxlength="120" placeholder="e.g. Level 02 Structural Plan" required>
-            </div>
-            <div class="field">
-              <label for="fp-level">Level / Zone <span class="label-optional">(optional)</span></label>
-              <input id="fp-level" name="level" maxlength="80" placeholder="e.g. Level 02, East Wing">
-            </div>
-            <div class="field field-full">
-              <div class="report-photos-header">
-                <span class="field-label">Drawing file</span>
-                <span class="note">PDF, PNG, JPEG, or WebP</span>
-              </div>
-              <label for="fp-file-input" id="fp-dropzone" class="photo-dropzone fp-dropzone">
-                <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
-                  <polyline points="17 8 12 3 7 8"></polyline>
-                  <line x1="12" y1="3" x2="12" y2="15"></line>
-                </svg>
-                <span class="photo-dropzone-text">Drop a PDF or image floor plan here, or click to browse</span>
-                <span id="fp-file-selected" class="photo-selected-name"></span>
-                <input type="file" id="fp-file-input" name="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/webp" class="photo-input-hidden" required>
-              </label>
-            </div>
-          </div>
-          <div class="form-actions fp-upload-actions">
-            <span id="fp-upload-status" class="note fp-upload-status is-hidden" role="status" aria-live="polite"></span>
-            <button id="fp-upload-submit" class="button" type="submit">Upload floor plan</button>
-          </div>
-        </form>
-      </section>
-      {{end}}
-
-      <div id="fp-mode-banner" class="fp-mode-banner is-hidden" role="status" aria-live="polite">
-        <div class="fp-mode-banner-copy">
-          <span class="fp-mode-dot" aria-hidden="true"></span>
-          <span id="fp-mode-banner-text">Click anywhere on the floor plan to place the pin.</span>
-        </div>
-        <button type="button" id="fp-mode-cancel" class="button-secondary fp-mode-cancel">Cancel</button>
+        {{if .IsInspector}}<button type="button" id="fp-toggle-upload" class="button" aria-haspopup="dialog" aria-controls="fp-upload-modal"><span aria-hidden="true">+</span> Upload Plan</button>{{end}}
       </div>
 
       <div class="fp-workspace">
@@ -84,7 +32,7 @@
           <div class="fp-sidebar-header">
             <h2>Plans <span id="fp-plans-count" class="section-count">0</span></h2>
           </div>
-          <div class="fp-sidebar-header">
+          <div class="fp-sidebar-search">
             <label for="fp-plan-search" class="sr-only">Search floor plans or levels</label>
             <input id="fp-plan-search" type="search" maxlength="120" placeholder="Search floor plans or levels…" aria-label="Search floor plans or levels" autocomplete="off">
           </div>
@@ -111,6 +59,10 @@
                 </svg>
                 <span>Drop new defect pin</span>
               </button>
+              <label for="fp-unpinned-select" class="sr-only">Pin an existing unpinned defect</label>
+              <select id="fp-unpinned-select" class="fp-filter-select fp-unpinned-select" aria-label="Pin an existing unpinned defect">
+                <option value="">Pin existing defect…</option>
+              </select>
             </div>
             {{end}}
 
@@ -147,7 +99,15 @@
           </div>
 
           <div class="fp-stage-layout">
-            <div id="fp-canvas-viewport" class="fp-canvas-viewport" tabindex="0" aria-label="Floor plan canvas. Scroll to zoom, drag to pan.">
+            <div id="fp-canvas-viewport" class="fp-canvas-viewport" tabindex="0" aria-label="Floor plan canvas. Scroll or press +/- to zoom, drag or use arrow keys to pan. In pin mode, use arrow keys to position the crosshair and Enter to place.">
+              <div id="fp-mode-banner" class="fp-mode-banner is-hidden" role="status" aria-live="polite">
+                <div class="fp-mode-banner-copy">
+                  <span class="fp-mode-dot" aria-hidden="true"></span>
+                  <span id="fp-mode-banner-text">Tap drawing to place pin</span>
+                </div>
+                <button type="button" id="fp-mode-cancel" class="button-secondary fp-mode-cancel">Cancel</button>
+              </div>
+
               <div id="fp-canvas-empty" class="fp-canvas-empty">
                 <div class="fp-empty-icon" aria-hidden="true">
                   <svg width="40" height="40" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
@@ -166,11 +126,19 @@
                 <div id="fp-image-wrapper" class="fp-image-wrapper">
                   <img id="fp-plan-image" class="fp-plan-image" alt="Selected floor plan" draggable="false">
                   <div id="fp-pins-layer" class="fp-pins-layer" aria-label="Defect pins"></div>
+                  <div id="fp-kb-crosshair" class="fp-kb-crosshair is-hidden" aria-hidden="true"></div>
                 </div>
               </div>
 
               <div id="fp-canvas-meta" class="fp-canvas-meta is-hidden">
                 <span id="fp-active-plan-name" class="fp-active-plan-name"></span>
+                <div class="fp-pin-legend" aria-label="Pin legend">
+                  <span class="fp-legend-item"><span class="fp-legend-dot" data-priority="High" aria-hidden="true"></span>High</span>
+                  <span class="fp-legend-item"><span class="fp-legend-dot" data-priority="Medium" aria-hidden="true"></span>Medium</span>
+                  <span class="fp-legend-item"><span class="fp-legend-dot" data-priority="Low" aria-hidden="true"></span>Low</span>
+                  <span class="fp-legend-item"><span class="fp-legend-dot" data-status="Ready for review" aria-hidden="true"></span>In review</span>
+                  <span class="fp-legend-item"><span class="fp-legend-dot" data-status="Resolved" aria-hidden="true"></span>Resolved</span>
+                </div>
                 <span id="fp-active-plan-stats" class="fp-active-plan-stats"></span>
               </div>
             </div>
@@ -232,6 +200,54 @@
         </section>
       </div>
     </main>
+
+    {{if .IsInspector}}
+    <dialog id="fp-upload-modal" class="modal modal-compact" aria-labelledby="fp-upload-heading">
+      <div class="modal-card">
+        <div class="modal-header">
+          <h2 id="fp-upload-heading">Upload floor plan</h2>
+          <button type="button" id="fp-upload-close" class="icon-button" aria-label="Close upload dialog">×</button>
+        </div>
+        <p id="fp-upload-error" class="form-error is-hidden" role="alert"></p>
+        <form id="fp-upload-form" class="modal-form">
+          <div class="field">
+            <label for="fp-name">Plan name</label>
+            <input id="fp-name" name="name" maxlength="120" placeholder="e.g. Level 02 Structural Plan" required>
+          </div>
+          <div class="field">
+            <label for="fp-level">Level / Zone <span class="label-optional">(optional)</span></label>
+            <input id="fp-level" name="level" maxlength="80" placeholder="e.g. Level 02, East Wing">
+          </div>
+          <div class="field">
+            <span class="field-label">Drawing file</span>
+            <label for="fp-file-input" id="fp-dropzone" class="photo-dropzone fp-dropzone">
+              <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"></path>
+                <polyline points="17 8 12 3 7 8"></polyline>
+                <line x1="12" y1="3" x2="12" y2="15"></line>
+              </svg>
+              <span class="photo-dropzone-text">Drop a drawing here or click to browse</span>
+              <span class="photo-dropzone-hint">PDF (renders page 1), PNG, JPEG, or WebP · max 25 MB</span>
+              <span id="fp-file-selected" class="photo-selected-name"></span>
+              <input type="file" id="fp-file-input" name="file" accept=".pdf,application/pdf,image/png,image/jpeg,image/webp" class="photo-input-hidden" required>
+            </label>
+          </div>
+          <div id="fp-upload-progress-wrap" class="upload-progress-wrap is-hidden" aria-live="polite">
+            <div class="upload-progress-meta">
+              <span id="fp-upload-progress-label" class="upload-progress-label">Uploading drawing…</span>
+              <span id="fp-upload-progress-pct" class="upload-progress-pct">0%</span>
+            </div>
+            <progress id="fp-upload-progress" class="upload-progress-bar" value="0" max="100"></progress>
+          </div>
+          <span id="fp-upload-status" class="note fp-upload-status is-hidden" role="status" aria-live="polite"></span>
+          <div class="modal-footer">
+            <button type="button" id="fp-upload-cancel" class="button-secondary">Cancel</button>
+            <button id="fp-upload-submit" class="button" type="submit">Upload plan</button>
+          </div>
+        </form>
+      </div>
+    </dialog>
+    {{end}}
 
     <dialog id="fp-create-dialog" class="modal modal-compact" aria-labelledby="fp-create-dialog-title">
       <div class="modal-card">

@@ -10,6 +10,7 @@
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>SiteInspect — Total Control of Your Site</title>
     <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
     <link rel="stylesheet" href="/static/css/style.css">
     <script src="/static/js/landing.js" defer></script>
   </head>
@@ -24,7 +25,7 @@
         <nav id="sa-nav-menu" class="sa-nav-links" aria-label="Landing navigation">
           <a href="#overview-section">Overview</a>
           <a href="#capabilities">Capabilities</a>
-          <a href="#roles">Roles</a>
+          <a href="#roles">Teams</a>
         </nav>
 
         <div class="sa-nav-actions">
@@ -57,29 +58,25 @@
         <div class="sa-hero-overlay" aria-hidden="true"></div>
         <div class="sa-container sa-hero-inner">
           <div class="sa-hero-display">
-            <span class="sa-blink-dot" aria-hidden="true">
-              <span class="sa-dot-base"></span>
-              <span class="sa-dot-pulse"></span>
-            </span>
             <h1 class="sa-display-heading">Total Control of Your Site</h1>
           </div>
           <div class="sa-divider" aria-hidden="true"></div>
           <div class="sa-hero-bottom">
             <div class="sa-hero-copy">
-              <p class="sa-hero-lead">Floor plans, defect registers, photo evidence, and team sign-off in one workspace.</p>
+              <p class="sa-hero-lead">Mark up floor plans, track site defects with photos, and sign off every fix in one place.</p>
+              {{if .IsAuthenticated}}
               <div class="sa-hero-actions">
-                {{if .IsAuthenticated}}
                 <a class="sa-btn sa-btn-primary" href="/overview">Open workspace</a>
-                {{else if .HasUsers}}
-                <a class="sa-btn sa-btn-primary" href="/login">Log in</a>
-                {{else}}
-                <a class="sa-btn sa-btn-primary" href="/setup">Set up workspace</a>
-                {{end}}
               </div>
-            </div>
-            <div class="sa-coords" aria-hidden="true">
-              <span class="sa-coord"><span data-coord-x>51.8652</span>°N</span>
-              <span class="sa-coord"><span data-coord-y>0.3915</span>°W</span>
+              {{else if not .HasUsers}}
+              <div class="sa-hero-actions">
+                <a class="sa-btn sa-btn-primary" href="/setup">Set up workspace</a>
+              </div>
+              {{else}}
+              <div class="sa-hero-actions">
+                <a class="sa-btn sa-btn-ghost" href="#overview-section">See how it works ↓</a>
+              </div>
+              {{end}}
             </div>
           </div>
         </div>
@@ -88,33 +85,231 @@
       <!-- Section 2: What We Do + 01-04 Tab Showcase -->
       <section id="overview-section" class="sa-section sa-section-white">
         <div class="sa-container">
-          <div class="sa-label">
-            <span class="sa-dot" aria-hidden="true"></span>
-            What we do
-          </div>
-          <h2 class="sa-editorial-h3">Floor plans, defects, photos, and sign-off — unified.</h2>
+          <div class="sa-label">What we do</div>
+          <h2 class="sa-editorial-h3">From first walkthrough to final sign-off, every drawing and defect stays connected.</h2>
 
           <div class="sa-tab-showcase" data-sa-tabs="outcomes">
             <div class="sa-tab-visual">
               <div class="sa-tab-panel is-active" data-tab-panel="0" role="tabpanel" id="sa-tab-panel-0" aria-labelledby="sa-tab-trigger-0">
-                <span class="sa-tab-panel-num">01</span>
-                <h3 class="sa-tab-panel-title">Pin on Floor Plans</h3>
-                <p class="sa-tab-panel-desc">Drop numbered markers directly onto uploaded PDF or image sheets.</p>
+                <div class="sa-tab-panel-grid">
+                  <div class="sa-tab-panel-copy">
+                    <span class="sa-tab-panel-num">01</span>
+                    <h3 class="sa-tab-panel-title">Pin on Floor Plans</h3>
+                    <p class="sa-tab-panel-desc">Drop numbered markers directly onto uploaded PDF or image sheets.</p>
+                  </div>
+                  <div class="sa-mock-card" aria-label="Floor plan pinning preview">
+                    <div class="sa-mock-header">
+                      <span class="sa-mock-header-title">Level 02 — East Wing</span>
+                      <span class="sa-mock-header-meta">PDF · 100%</span>
+                    </div>
+                    <div class="sa-mock-blueprint">
+                      <svg class="sa-mock-blueprint-svg" viewBox="0 0 360 192" aria-hidden="true">
+                        <defs>
+                          <pattern id="sa-bp-grid" width="18" height="18" patternUnits="userSpaceOnUse">
+                            <path d="M 18 0 L 0 0 0 18" fill="none" stroke="#e4e7f0" stroke-width="0.75"></path>
+                          </pattern>
+                        </defs>
+                        <rect width="360" height="192" fill="url(#sa-bp-grid)" rx="4"></rect>
+                        <!-- Outer walls -->
+                        <rect x="20" y="18" width="320" height="156" fill="none" stroke="#19191a" stroke-width="2.5"></rect>
+                        <!-- Interior room partitions -->
+                        <line x1="138" y1="18" x2="138" y2="112" stroke="#303130" stroke-width="2"></line>
+                        <line x1="20" y1="112" x2="218" y2="112" stroke="#303130" stroke-width="2"></line>
+                        <line x1="242" y1="18" x2="242" y2="174" stroke="#303130" stroke-width="2"></line>
+                        <!-- Door gaps & swing arcs -->
+                        <line x1="168" y1="112" x2="196" y2="112" stroke="#fbfbfd" stroke-width="3"></line>
+                        <path d="M 168 112 A 28 28 0 0 1 196 140" fill="none" stroke="#a2a8a1" stroke-width="1.2" stroke-dasharray="3 2"></path>
+                        <line x1="242" y1="68" x2="242" y2="96" stroke="#fbfbfd" stroke-width="3"></line>
+                        <path d="M 242 68 A 28 28 0 0 0 214 96" fill="none" stroke="#a2a8a1" stroke-width="1.2" stroke-dasharray="3 2"></path>
+                        <!-- Room labels -->
+                        <text x="32" y="38" class="sa-bp-room-label">MECH 204</text>
+                        <text x="150" y="38" class="sa-bp-room-label">CORRIDOR 2B</text>
+                        <text x="254" y="38" class="sa-bp-room-label">EAST LOBBY</text>
+                        <text x="32" y="132" class="sa-bp-room-label">RISER SHAFT</text>
+                        <!-- Pin #012 Open -->
+                        <g>
+                          <circle cx="84" cy="74" r="14" class="sa-bp-pin-open"></circle>
+                          <text x="84" y="78" text-anchor="middle" class="sa-bp-pin-text">012</text>
+                        </g>
+                        <!-- Pin #014 In progress (active) -->
+                        <g>
+                          <circle cx="210" cy="82" r="20" class="sa-bp-pin-pulse"></circle>
+                          <circle cx="210" cy="82" r="14" class="sa-bp-pin-progress"></circle>
+                          <text x="210" y="86" text-anchor="middle" class="sa-bp-pin-text">014</text>
+                        </g>
+                        <!-- Pin #019 Resolved -->
+                        <g>
+                          <circle cx="298" cy="126" r="14" class="sa-bp-pin-resolved"></circle>
+                          <text x="298" y="130" text-anchor="middle" class="sa-bp-pin-text">019</text>
+                        </g>
+                      </svg>
+                      <div class="sa-mock-float-card">
+                        <div class="sa-mock-float-info">
+                          <span class="sa-mock-float-title">#014 · Exposed conduit near door</span>
+                          <span class="sa-mock-float-sub">Level 02, East Wing · High</span>
+                        </div>
+                        <span class="sa-mock-pill sa-mock-pill--progress">In progress</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
+
               <div class="sa-tab-panel" data-tab-panel="1" role="tabpanel" id="sa-tab-panel-1" aria-labelledby="sa-tab-trigger-1" hidden>
-                <span class="sa-tab-panel-num">02</span>
-                <h3 class="sa-tab-panel-title">Track Every Defect</h3>
-                <p class="sa-tab-panel-desc">Filter issues live across table and kanban views by trade.</p>
+                <div class="sa-tab-panel-grid">
+                  <div class="sa-tab-panel-copy">
+                    <span class="sa-tab-panel-num">02</span>
+                    <h3 class="sa-tab-panel-title">Track Every Defect</h3>
+                    <p class="sa-tab-panel-desc">Filter observations live by status, trade, priority, or location.</p>
+                  </div>
+                  <div class="sa-mock-card" aria-label="Defect register preview">
+                    <div class="sa-mock-header">
+                      <span class="sa-mock-header-title">Defect Register</span>
+                      <span class="sa-mock-header-meta">14 observations</span>
+                    </div>
+                    <div class="sa-mock-filter-bar">
+                      <span class="sa-mock-filter-pill is-active">All</span>
+                      <span class="sa-mock-filter-pill">Open</span>
+                      <span class="sa-mock-filter-pill">Ready for review</span>
+                      <span class="sa-mock-filter-pill">Resolved</span>
+                    </div>
+                    <div class="sa-mock-rows">
+                      <div class="sa-mock-row">
+                        <div class="sa-mock-row-top">
+                          <span class="sa-mock-ref">#014</span>
+                          <span class="sa-mock-row-title">Exposed conduit near door</span>
+                        </div>
+                        <div class="sa-mock-row-meta">
+                          <span class="sa-mock-chip sa-mock-chip--electrical">Electrical</span>
+                          <span class="sa-mock-prio sa-mock-prio--high">High</span>
+                          <span class="sa-mock-pill sa-mock-pill--open">Open</span>
+                        </div>
+                      </div>
+                      <div class="sa-mock-row">
+                        <div class="sa-mock-row-top">
+                          <span class="sa-mock-ref">#012</span>
+                          <span class="sa-mock-row-title">Diffuser seal gap in Mech 204</span>
+                        </div>
+                        <div class="sa-mock-row-meta">
+                          <span class="sa-mock-chip sa-mock-chip--hvac">HVAC</span>
+                          <span class="sa-mock-prio sa-mock-prio--medium">Medium</span>
+                          <span class="sa-mock-pill sa-mock-pill--review">Ready for review</span>
+                        </div>
+                      </div>
+                      <div class="sa-mock-row">
+                        <div class="sa-mock-row-top">
+                          <span class="sa-mock-ref">#019</span>
+                          <span class="sa-mock-row-title">Drywall patch at Lobby North</span>
+                        </div>
+                        <div class="sa-mock-row-meta">
+                          <span class="sa-mock-chip sa-mock-chip--finishing">Finishing</span>
+                          <span class="sa-mock-prio sa-mock-prio--low">Low</span>
+                          <span class="sa-mock-pill sa-mock-pill--resolved">Resolved</span>
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
+
               <div class="sa-tab-panel" data-tab-panel="2" role="tabpanel" id="sa-tab-panel-2" aria-labelledby="sa-tab-trigger-2" hidden>
-                <span class="sa-tab-panel-num">03</span>
-                <h3 class="sa-tab-panel-title">Verify With Photos</h3>
-                <p class="sa-tab-panel-desc">Attach site photos and timestamped field notes before sign-off.</p>
+                <div class="sa-tab-panel-grid">
+                  <div class="sa-tab-panel-copy">
+                    <span class="sa-tab-panel-num">03</span>
+                    <h3 class="sa-tab-panel-title">Verify With Photos</h3>
+                    <p class="sa-tab-panel-desc">Attach site photos and timestamped field notes before sign-off.</p>
+                  </div>
+                  <div class="sa-mock-card" aria-label="Photo evidence and verification preview">
+                    <div class="sa-mock-header">
+                      <span class="sa-mock-header-title">#014 · Evidence &amp; Activity</span>
+                      <span class="sa-mock-pill sa-mock-pill--review">Ready for review</span>
+                    </div>
+                    <div class="sa-mock-evidence-body">
+                      <div class="sa-mock-evidence-grid">
+                        <div class="sa-mock-photo-frame">
+                          <svg class="sa-mock-photo-svg" viewBox="0 0 160 104" aria-hidden="true">
+                            <rect width="160" height="104" fill="#180c2d"></rect>
+                            <rect x="16" y="14" width="128" height="76" fill="#23143d" stroke="#423266" stroke-width="1"></rect>
+                            <!-- Sealed junction box & conduit -->
+                            <line x1="80" y1="14" x2="80" y2="40" stroke="#9788ff" stroke-width="5"></line>
+                            <rect x="73" y="25" width="14" height="5" rx="1.5" fill="#d7d8ff"></rect>
+                            <rect x="62" y="38" width="36" height="32" rx="3" fill="#30214f" stroke="#bab7ff" stroke-width="1.5"></rect>
+                            <circle cx="80" cy="54" r="6" fill="#36b37e"></circle>
+                            <path d="M77.2 54.1l2 2 3.8-4" fill="none" stroke="#ffffff" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"></path>
+                            <!-- Viewfinder brackets -->
+                            <path d="M10 22V10h12M138 10h12v12M150 82v12h-12M22 94H10V82" fill="none" stroke="#ffffff" stroke-opacity="0.45" stroke-width="1.5"></path>
+                          </svg>
+                          <div class="sa-mock-photo-caption">AFTER FIX · 14:22</div>
+                        </div>
+                        <div class="sa-mock-note">
+                          <div class="sa-mock-note-meta">M. Rivera · Electrical · 14:22</div>
+                          <p class="sa-mock-note-text">Conduit sealed &amp; conduit clamp secured</p>
+                          <div class="sa-mock-note-loc">Level 02, East Wing · Pin #014</div>
+                        </div>
+                      </div>
+                    </div>
+                    <div class="sa-mock-action-bar">
+                      <span class="sa-mock-action-hint">Awaiting inspector review</span>
+                      <div class="sa-mock-action-group">
+                        <span class="sa-mock-btn-secondary">Reopen</span>
+                        <span class="sa-mock-btn-verify">
+                          <svg viewBox="0 0 16 16" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <polyline points="3.5 8.5 6.5 11.5 12.5 4.5"></polyline>
+                          </svg>
+                          Verify &amp; Resolve
+                        </span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
+
               <div class="sa-tab-panel" data-tab-panel="3" role="tabpanel" id="sa-tab-panel-3" aria-labelledby="sa-tab-trigger-3" hidden>
-                <span class="sa-tab-panel-num">04</span>
-                <h3 class="sa-tab-panel-title">Close Out &amp; Sign Off</h3>
-                <p class="sa-tab-panel-desc">Track verified resolutions and project progress at a glance.</p>
+                <div class="sa-tab-panel-grid">
+                  <div class="sa-tab-panel-copy">
+                    <span class="sa-tab-panel-num">04</span>
+                    <h3 class="sa-tab-panel-title">Close Out &amp; Sign Off</h3>
+                    <p class="sa-tab-panel-desc">Track verified resolutions and project progress at a glance.</p>
+                  </div>
+                  <div class="sa-mock-card" aria-label="Project closeout and PDF report preview">
+                    <div class="sa-mock-header">
+                      <span class="sa-mock-header-title">Project Overview · East Wing</span>
+                      <span class="sa-mock-header-meta">Updated today</span>
+                    </div>
+                    <div class="sa-mock-closeout-body">
+                      <div class="sa-mock-progress-box">
+                        <div class="sa-mock-progress-head">
+                          <span class="sa-mock-progress-label">Closeout progress</span>
+                          <span class="sa-mock-progress-pct">92% resolved</span>
+                        </div>
+                        <div class="sa-mock-progress-track">
+                          <div class="sa-mock-progress-fill"></div>
+                        </div>
+                      </div>
+                      <div class="sa-mock-kpis">
+                        <div class="sa-mock-kpi">
+                          <span class="sa-mock-kpi-label">Open</span>
+                          <span class="sa-mock-kpi-val sa-mock-kpi-val--open">2</span>
+                        </div>
+                        <div class="sa-mock-kpi">
+                          <span class="sa-mock-kpi-label">In review</span>
+                          <span class="sa-mock-kpi-val sa-mock-kpi-val--review">3</span>
+                        </div>
+                        <div class="sa-mock-kpi">
+                          <span class="sa-mock-kpi-label">Resolved</span>
+                          <span class="sa-mock-kpi-val sa-mock-kpi-val--resolved">56</span>
+                        </div>
+                      </div>
+                      <div class="sa-mock-export-chip">
+                        <svg viewBox="0 0 16 16" width="14" height="14" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                          <path d="M9.5 1.5H4a1.5 1.5 0 0 0-1.5 1.5v10A1.5 1.5 0 0 0 4 14.5h8a1.5 1.5 0 0 0 1.5-1.5V5.5L9.5 1.5z"></path>
+                          <polyline points="9.5 1.5 9.5 5.5 13.5 5.5"></polyline>
+                        </svg>
+                        <span>Snagging Report PDF · Floor plan pin maps + photos</span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
               </div>
             </div>
 
@@ -148,16 +343,11 @@
       <section id="capabilities" class="sa-section sa-section-white sa-border-top">
         <div class="sa-container sa-solutions-grid">
           <div class="sa-solutions-intro">
-            <div class="sa-label">
-              <span class="sa-dot" aria-hidden="true"></span>
-              Capabilities
-            </div>
+            <div class="sa-label">Capabilities</div>
             <p class="sa-solutions-copy">Precision defect tracking from first inspection to final sign-off.</p>
             {{if .IsAuthenticated}}
             <a class="sa-btn sa-btn-primary" href="/overview">Open workspace</a>
-            {{else if .HasUsers}}
-            <a class="sa-btn sa-btn-primary" href="/login">Log in</a>
-            {{else}}
+            {{else if not .HasUsers}}
             <a class="sa-btn sa-btn-primary" href="/setup">Set up workspace</a>
             {{end}}
           </div>
@@ -165,60 +355,72 @@
           <div class="sa-solutions-list">
             <div class="sa-solution-row">
               <span class="sa-solution-num">01</span>
-              <span class="sa-solution-title">Floor Plan Pinning</span>
+              <div class="sa-solution-content">
+                <span class="sa-solution-title">Floor Plan Pinning</span>
+                <p class="sa-solution-detail">Drop numbered defect pins directly onto uploaded PDF or image sheets with zoom and pan.</p>
+              </div>
             </div>
             <div class="sa-solution-row">
               <span class="sa-solution-num">02</span>
-              <span class="sa-solution-title">Defect Register</span>
+              <div class="sa-solution-content">
+                <span class="sa-solution-title">Defect Register</span>
+                <p class="sa-solution-detail">Filter and triage observations live by status, trade, priority, or floor plan location.</p>
+              </div>
             </div>
             <div class="sa-solution-row">
               <span class="sa-solution-num">03</span>
-              <span class="sa-solution-title">Photo Evidence</span>
+              <div class="sa-solution-content">
+                <span class="sa-solution-title">Photo Evidence</span>
+                <p class="sa-solution-detail">Attach site photos and contractor fix submissions directly to each snag record.</p>
+              </div>
             </div>
             <div class="sa-solution-row">
               <span class="sa-solution-num">04</span>
-              <span class="sa-solution-title">Audit Notes &amp; History</span>
+              <div class="sa-solution-content">
+                <span class="sa-solution-title">Audit Notes &amp; History</span>
+                <p class="sa-solution-detail">Keep a timestamped trail of field updates, assignments, and inspector sign-offs.</p>
+              </div>
             </div>
             <div class="sa-solution-row">
               <span class="sa-solution-num">05</span>
-              <span class="sa-solution-title">Multi-Project Teams</span>
+              <div class="sa-solution-content">
+                <span class="sa-solution-title">Multi-Project Teams</span>
+                <p class="sa-solution-detail">Run multiple projects with role-based access for leadership, inspectors, contractors, and clients.</p>
+              </div>
             </div>
           </div>
         </div>
       </section>
 
-      <!-- Section 4: Roles Strip -->
+      <!-- Section 4: Teams Strip -->
       <section id="roles" class="sa-section sa-section-tint">
         <div class="sa-container">
-          <div class="sa-label">
-            <span class="sa-dot" aria-hidden="true"></span>
-            Roles
-          </div>
-          <h2 class="sa-editorial-h2">Built for every role</h2>
+          <div class="sa-label">Teams</div>
+          <h2 class="sa-editorial-h2">Structured for every stage of delivery</h2>
 
           <div class="sa-roles-grid">
             <article class="sa-role-card">
-              <span class="user-role-badge" data-role="admin">admin</span>
-              <h3>Admins</h3>
-              <p>Manage workspace team members, roles, and access.</p>
+              <span class="sa-role-index">01</span>
+              <h3>Project Leadership</h3>
+              <p>Organize projects, invite members, and manage workspace access.</p>
             </article>
 
             <article class="sa-role-card">
-              <span class="user-role-badge" data-role="inspector">inspector</span>
-              <h3>Inspectors</h3>
-              <p>Pin defects, verify fixes, and manage projects.</p>
+              <span class="sa-role-index">02</span>
+              <h3>Site Inspection</h3>
+              <p>Pin observations on floor plans, verify fixes, and onboard contractors.</p>
             </article>
 
             <article class="sa-role-card">
-              <span class="user-role-badge" data-role="contractor">contractor</span>
-              <h3>Contractors</h3>
-              <p>Track assigned items and upload fix photos.</p>
+              <span class="sa-role-index">03</span>
+              <h3>Field Execution</h3>
+              <p>Review assigned defects, upload fix photos, and submit for sign-off.</p>
             </article>
 
             <article class="sa-role-card">
-              <span class="user-role-badge" data-role="viewer">viewer</span>
-              <h3>Viewers</h3>
-              <p>Follow live progress across plans and defects.</p>
+              <span class="sa-role-index">04</span>
+              <h3>Client Visibility</h3>
+              <p>Follow live completion progress, pinned plans, and PDF reports.</p>
             </article>
           </div>
         </div>
@@ -232,17 +434,7 @@
           <img src="/static/img/logo.svg" alt="" width="22" height="22">
           <span class="brand-name">SiteInspect</span>
         </a>
-        <div class="sa-footer-minimal-right">
-          {{if .IsAuthenticated}}
-          <a class="sa-footer-minimal-link" href="/overview">Workspace</a>
-          {{else if .HasUsers}}
-          <a class="sa-footer-minimal-link" href="/login">Log in</a>
-          {{else}}
-          <a class="sa-footer-minimal-link" href="/setup">Set up</a>
-          {{end}}
-          <span class="sa-footer-sep" aria-hidden="true">·</span>
-          <span class="sa-footer-legal">&copy; 2026 SITEINSPECT</span>
-        </div>
+        <span class="sa-footer-legal">&copy; 2026 SITEINSPECT</span>
       </div>
     </footer>
   </body>

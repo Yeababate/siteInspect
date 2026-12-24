@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -410,5 +411,186 @@ func TestProjectCookieNameHelper(t *testing.T) {
 	api.exportDefectsPDF(pdfRR, pdfReq)
 	if pdfRR.Code != http.StatusOK || pdfRR.Header().Get("Content-Type") != "application/pdf" {
 		t.Fatalf("viewer exportDefectsPDF = %d ct=%q", pdfRR.Code, pdfRR.Header().Get("Content-Type"))
+	}
+}
+
+func TestReportExceeds200DefectsAndBatchLoads(t *testing.T) {
+	_, repo, defectsSvc, pages := setupProjectTestServer(t)
+	ctx := context.Background()
+
+	for i := 1; i <= 205; i++ {
+		id, err := repo.Create(ctx, model.Defect{
+			ProjectID: 1,
+			Title:     fmt.Sprintf("Report defect %03d", i),
+			Location:  "Sector A",
+			Priority:  "Medium",
+			Category:  "General",
+		})
+		if err != nil {
+			t.Fatalf("Create %d: %v", i, err)
+		}
+		if i == 1 || i == 205 {
+			if _, err := defectsSvc.AddPhoto(ctx, int(id), fmt.Sprintf("p%d.png", i), makeTinyPNG(t)); err != nil {
+				t.Fatalf("AddPhoto %d: %v", i, err)
+			}
+			if _, err := repo.CreateNote(ctx, model.Note{
+				DefectID: int(id),
+				Kind:     "comment",
+				Author:   "Inspector",
+				Body:     fmt.Sprintf("Batch note %03d", i),
+			}); err != nil {
+				t.Fatalf("CreateNote %d: %v", i, err)
+			}
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/reports/print", nil)
+	viewer := model.User{ID: 1, Username: "inspector", DisplayName: "Inspector", Role: model.RoleInspector, Active: true}
+	req = req.WithContext(auth.WithUser(req.Context(), viewer))
+	rr := httptest.NewRecorder()
+	pages.Report(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /reports/print = %d: %s", rr.Code, rr.Body.String())
+	}
+	html := rr.Body.String()
+	for _, want := range []string{
+		"Report defect 001",
+		"Report defect 205",
+		"Batch note 001",
+		"Batch note 205",
+		"205",
+	} {
+		if !strings.Contains(html, want) {
+			t.Fatalf("report HTML missing %q", want)
+		}
+	}
+}
+
+func TestOverviewFocusMetricsAndCompatibility(t *testing.T) {
+	_, repo, _, pages := setupProjectTestServer(t)
+	ctx := context.Background()
+
+	// Create second project to confirm project isolation on focus metrics.
+	p2, err := repo.CreateProject(ctx, model.Project{Name: "Project Two", Code: "P2"})
+	if err != nil {
+		t.Fatalf("CreateProject: %v", err)
+	}
+
+	user := model.User{ID: 1, Username: "alex", DisplayName: "Alex Rivera", Role: model.RoleInspector, Active: true}
+
+	// Project 1 defects:
+	// - 2 non-resolved assigned to Alex (one by DisplayName, one by Username)
+	// - 1 resolved assigned to Alex (must not count toward AssignedOpenCount)
+	// - 1 non-resolved assigned to someone else
+	// - 1 defect in Project 2 assigned to Alex (must be isolated)
+	if _, err := repo.Create(ctx, model.Defect{ProjectID: 1, Title: "D1", Location: "L1", Priority: "High", Category: "Safety", Assignee: "Alex Rivera"}); err != nil {
+		t.Fatalf("Create D1: %v", err)
+	}
+	d2ID, err := repo.Create(ctx, model.Defect{ProjectID: 1, Title: "D2", Location: "L1", Priority: "Medium", Category: "Safety", Assignee: "  ALEX  "})
+	if err != nil {
+		t.Fatalf("Create D2: %v", err)
+	}
+	inProgress := "In progress"
+	if _, err := repo.Update(ctx, int(d2ID), model.DefectUpdate{Status: &inProgress}); err != nil {
+		t.Fatalf("Update D2: %v", err)
+	}
+	d3ID, err := repo.Create(ctx, model.Defect{ProjectID: 1, Title: "D3", Location: "L2", Priority: "Low", Category: "Electrical", Assignee: "Alex Rivera"})
+	if err != nil {
+		t.Fatalf("Create D3: %v", err)
+	}
+	resolved := "Resolved"
+	if _, err := repo.Update(ctx, int(d3ID), model.DefectUpdate{Status: &resolved}); err != nil {
+		t.Fatalf("Update D3: %v", err)
+	}
+	if _, err := repo.Create(ctx, model.Defect{ProjectID: 1, Title: "D4", Location: "L2", Priority: "Low", Category: "General", Assignee: "Maya Plumber"}); err != nil {
+		t.Fatalf("Create D4: %v", err)
+	}
+	if _, err := repo.Create(ctx, model.Defect{ProjectID: p2.ID, Title: "P2 D5", Location: "Roof", Priority: "High", Category: "Safety", Assignee: "Alex Rivera"}); err != nil {
+		t.Fatalf("Create D5: %v", err)
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/overview", nil)
+	req = req.WithContext(auth.WithUser(req.Context(), user))
+
+	// Check focus metrics via buildOverviewData.
+	base, err := pages.newPageBase(req)
+	if err != nil {
+		t.Fatalf("newPageBase: %v", err)
+	}
+	data, err := pages.buildOverviewData(req.Context(), base)
+	if err != nil {
+		t.Fatalf("buildOverviewData: %v", err)
+	}
+	if data.Summary.Total != 4 || len(data.Recent) != 4 {
+		t.Fatalf("unexpected summary/recent: summary=%+v recent=%d", data.Summary, len(data.Recent))
+	}
+	if data.AssignedOpenCount != 2 {
+		t.Fatalf("AssignedOpenCount = %d, want 2", data.AssignedOpenCount)
+	}
+	if len(data.CategoryBreakdown) != 3 {
+		t.Fatalf("CategoryBreakdown len = %d, want 3 (%+v)", len(data.CategoryBreakdown), data.CategoryBreakdown)
+	}
+	wantCats := map[string]model.CategoryBreakdown{
+		"Safety":     {Category: "Safety", OpenCount: 2, TotalCount: 2},
+		"General":    {Category: "General", OpenCount: 1, TotalCount: 1},
+		"Electrical": {Category: "Electrical", OpenCount: 0, TotalCount: 1},
+	}
+	for _, got := range data.CategoryBreakdown {
+		want, ok := wantCats[got.Category]
+		if !ok || got != want {
+			t.Fatalf("unexpected CategoryBreakdown entry %+v, want %+v", got, want)
+		}
+	}
+
+	// Verify Overview HTTP handler renders templates/index.html cleanly without error.
+	rr := httptest.NewRecorder()
+	pages.Overview(rr, req)
+	if rr.Code != http.StatusOK || !strings.Contains(rr.Body.String(), "Main Site") {
+		t.Fatalf("GET /overview = %d: %s", rr.Code, rr.Body.String())
+	}
+}
+
+func TestReportBoundsPhotosPerDefect(t *testing.T) {
+	_, repo, defectsSvc, pages := setupProjectTestServer(t)
+	ctx := context.Background()
+
+	defectID, err := repo.Create(ctx, model.Defect{
+		ProjectID: 1,
+		Title:     "Multi-photo defect",
+		Location:  "Facade",
+		Priority:  "High",
+		Category:  "General",
+	})
+	if err != nil {
+		t.Fatalf("Create defect: %v", err)
+	}
+
+	pngBytes := makeTinyPNG(t)
+	for i := 1; i <= 8; i++ {
+		if _, err := defectsSvc.AddPhoto(ctx, int(defectID), fmt.Sprintf("photo-%d.png", i), pngBytes); err != nil {
+			t.Fatalf("AddPhoto %d: %v", i, err)
+		}
+	}
+
+	req := httptest.NewRequest(http.MethodGet, "/reports/print", nil)
+	inspector := model.User{ID: 1, Username: "inspector", DisplayName: "Inspector", Role: model.RoleInspector, Active: true}
+	req = req.WithContext(auth.WithUser(req.Context(), inspector))
+	rr := httptest.NewRecorder()
+	pages.Report(rr, req)
+	if rr.Code != http.StatusOK {
+		t.Fatalf("GET /reports/print = %d: %s", rr.Code, rr.Body.String())
+	}
+
+	html := rr.Body.String()
+	photoPrefix := fmt.Sprintf(`/api/defects/%d/photos/`, defectID)
+	if got := strings.Count(html, photoPrefix); got != 6 {
+		t.Fatalf("rendered defect photo <img> count = %d, want 6", got)
+	}
+	if !strings.Contains(html, `loading="lazy"`) {
+		t.Fatalf("expected report photo <img> tags to include loading=\"lazy\"")
+	}
+	wantNotice := "+ 2 additional photos omitted to keep print report fast — open this defect in SiteInspect to view all."
+	if !strings.Contains(html, wantNotice) {
+		t.Fatalf("expected omitted-photos notice %q in report HTML", wantNotice)
 	}
 }

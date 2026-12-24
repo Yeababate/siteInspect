@@ -90,34 +90,27 @@
     });
   }
 
-  function initHeroCoordinates() {
-    if (window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+  function initHeroVideoMotion() {
+    const video = document.querySelector('.sa-hero-video');
+    if (!video) {
       return;
     }
-    const hero = document.querySelector('.sa-hero-video-holder');
-    const coordX = hero ? hero.querySelector('[data-coord-x]') : null;
-    const coordY = hero ? hero.querySelector('[data-coord-y]') : null;
-    if (!hero || !coordX || !coordY) {
-      return;
+
+    const prefersReducedMotion = Boolean(
+      window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    );
+    const saveData = Boolean(navigator.connection && navigator.connection.saveData);
+
+    if (prefersReducedMotion || saveData) {
+      video.pause();
+      video.removeAttribute('autoplay');
     }
-    const baseX = parseFloat(coordX.textContent) || 51.8652;
-    const baseY = parseFloat(coordY.textContent) || 0.3915;
-    hero.addEventListener('pointermove', (event) => {
-      const rect = hero.getBoundingClientRect();
-      if (!rect.width || !rect.height) {
-        return;
-      }
-      const nx = (event.clientX - rect.left) / rect.width - 0.5;
-      const ny = (event.clientY - rect.top) / rect.height - 0.5;
-      coordX.textContent = (baseX + nx * 0.008).toFixed(4);
-      coordY.textContent = (baseY + ny * 0.008).toFixed(4);
-    });
   }
 
   function init() {
     initTabShowcases();
     initMobileNav();
-    initHeroCoordinates();
+    initHeroVideoMotion();
   }
 
   if (document.readyState === 'loading') {

@@ -10,7 +10,9 @@
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>Overview — SiteInspect</title>
     <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/common.js" defer></script>
     <script src="/static/js/app.js" defer></script>
     <script src="/static/js/auth.js" defer></script>
   </head>
@@ -19,15 +21,15 @@
     <main class="wrap dashboard">
       <section class="hero-banner" aria-label="Site overview">
         <div class="dashboard-heading">
-          <div>
+          <div class="page-title-group">
             <h1>{{if .ActiveProject.Name}}{{.ActiveProject.Name}}{{else}}Overview{{end}}{{if .ActiveProject.Code}} <span class="tag">{{.ActiveProject.Code}}</span>{{end}}</h1>
-            <p class="intro">{{if .ActiveProject.Location}}{{.ActiveProject.Location}} — {{end}}Your site observations at a glance.</p>
+            {{if .ActiveProject.Location}}<span class="project-location-pill">{{.ActiveProject.Location}}</span>{{end}}
           </div>
           <div class="row-actions">
             <a class="button-secondary" href="/api/defects/export.pdf" download="siteinspect-defects.pdf">Export PDF</a>
             {{if .IsInspector}}
             <a class="button" href="/defects#report-heading">
-              <span aria-hidden="true">+</span> Report defect
+              <span aria-hidden="true">+</span> New Defect
             </a>
             {{else}}
             <a class="button-secondary" href="/defects">
@@ -44,36 +46,68 @@
           <progress id="overview-progress" class="completion-progress" value="0" max="100" data-total="{{.Summary.Total}}" data-resolved="{{.Summary.Resolved}}"></progress>
         </div>
       </section>
-      <section class="overview-stats" aria-label="Defect summary">
-        <div class="stat-card" data-tone="total">
-          <span>Total defects</span>
-          <strong>{{.Summary.Total}}</strong>
-        </div>
-        <div class="stat-card" data-tone="open">
-          <span>Open</span>
-          <strong>{{.Summary.Open}}</strong>
-        </div>
-        <div class="stat-card" data-tone="progress">
-          <span>In progress</span>
-          <strong>{{.Summary.InProgress}}</strong>
-        </div>
-        <div class="stat-card" data-tone="review">
-          <span>Ready for review</span>
-          <strong>{{.Summary.ReadyForReview}}</strong>
-        </div>
-        <div class="stat-card" data-tone="resolved">
-          <span>Resolved</span>
-          <strong>{{.Summary.Resolved}}</strong>
-        </div>
-        <div class="stat-card{{if gt .Summary.HighOpen 0}} stat-card-warn is-alert{{end}}" data-tone="high">
-          <span>High priority open</span>
-          <strong>{{.Summary.HighOpen}}</strong>
-        </div>
-        <div class="stat-card{{if gt .Summary.Overdue 0}} stat-card-danger is-alert{{end}}" data-tone="overdue">
-          <span>Overdue</span>
-          <strong>{{.Summary.Overdue}}</strong>
+      {{if or (gt .AssignedOpenCount 0) (gt .Summary.Overdue 0) (gt .Summary.ReadyForReview 0)}}
+      <section class="overview-focus-strip" aria-label="Needs attention">
+        <span class="focus-strip-label">Needs attention</span>
+        <div class="focus-strip-chips">
+          {{if gt .AssignedOpenCount 0}}
+          <a class="focus-chip focus-chip-primary" href="/defects?assigned_to_me=true">Assigned to you <strong>{{.AssignedOpenCount}}</strong></a>
+          {{end}}
+          {{if gt .Summary.Overdue 0}}
+          <a class="focus-chip focus-chip-danger" href="/defects?overdue=true">Overdue <strong>{{.Summary.Overdue}}</strong></a>
+          {{end}}
+          {{if gt .Summary.ReadyForReview 0}}
+          <a class="focus-chip focus-chip-review" href="/defects?status=Ready+for+review">Awaiting review <strong>{{.Summary.ReadyForReview}}</strong></a>
+          {{end}}
         </div>
       </section>
+      {{end}}
+      <section class="overview-stats" aria-label="Defect summary">
+        <a class="stat-card stat-card-link" data-tone="total" href="/defects">
+          <span>Total defects</span>
+          <strong>{{.Summary.Total}}</strong>
+        </a>
+        <a class="stat-card stat-card-link" data-tone="open" href="/defects?status=Open">
+          <span>Open</span>
+          <strong>{{.Summary.Open}}</strong>
+        </a>
+        <a class="stat-card stat-card-link" data-tone="progress" href="/defects?status=In+progress">
+          <span>In progress</span>
+          <strong>{{.Summary.InProgress}}</strong>
+        </a>
+        <a class="stat-card stat-card-link" data-tone="review" href="/defects?status=Ready+for+review">
+          <span>Ready for review</span>
+          <strong>{{.Summary.ReadyForReview}}</strong>
+        </a>
+        <a class="stat-card stat-card-link" data-tone="resolved" href="/defects?status=Resolved">
+          <span>Resolved</span>
+          <strong>{{.Summary.Resolved}}</strong>
+        </a>
+        <a class="stat-card stat-card-link{{if gt .Summary.HighOpen 0}} stat-card-warn is-alert{{end}}" data-tone="high" href="/defects?priority=High">
+          <span>High priority open</span>
+          <strong>{{.Summary.HighOpen}}</strong>
+        </a>
+        <a class="stat-card stat-card-link{{if gt .Summary.Overdue 0}} stat-card-danger is-alert{{end}}" data-tone="overdue" href="/defects?overdue=true">
+          <span>Overdue</span>
+          <strong>{{.Summary.Overdue}}</strong>
+        </a>
+      </section>
+      {{if .CategoryBreakdown}}
+      <section class="trade-breakdown-panel" aria-labelledby="trade-breakdown-heading">
+        <div class="panel-heading">
+          <h2 id="trade-breakdown-heading">By trade</h2>
+          <a href="/defects">Filter register <span aria-hidden="true">→</span></a>
+        </div>
+        <div class="trade-breakdown-list">
+          {{range .CategoryBreakdown}}
+          <a class="trade-chip-link" href="/defects?category={{.Category}}" data-category="{{.Category}}">
+            <span class="trade-chip-name">{{.Category}}</span>
+            <span class="trade-chip-count">{{.OpenCount}} open / {{.TotalCount}}</span>
+          </a>
+          {{end}}
+        </div>
+      </section>
+      {{end}}
       <section class="recent-panel" aria-labelledby="recent-heading">
         <div class="panel-heading">
           <h2 id="recent-heading">Recent observations</h2>

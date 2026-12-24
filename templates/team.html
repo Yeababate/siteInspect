@@ -10,7 +10,9 @@
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>Team — SiteInspect</title>
     <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
     <link rel="stylesheet" href="/static/css/style.css">
+    <script src="/static/js/common.js" defer></script>
     <script src="/static/js/auth.js" defer></script>
     <script src="/static/js/team.js" defer></script>
   </head>
@@ -19,101 +21,101 @@
 
     <main class="wrap register">
       <div class="register-heading">
-        <div>
+        <div class="page-title-group">
           {{if .IsAdmin}}
           <h1>Team management</h1>
-          <p class="intro">Add inspectors, contractors, and viewers, and manage workspace access.</p>
           {{else}}
           <h1>Team</h1>
-          <p class="intro">Add contractor accounts and view workspace members.</p>
           {{end}}
+          <span id="team-count" class="count-pill">Loading…</span>
+        </div>
+        <div class="row-actions">
+          <button type="button" id="team-open-invite" class="button" aria-haspopup="dialog" aria-controls="team-invite-modal"><span aria-hidden="true">+</span> Invite</button>
         </div>
       </div>
 
       <div id="team-status" class="status-banner is-hidden" role="status" aria-live="polite"></div>
 
-      <div class="team-grid">
-        <section class="report report-panel" aria-labelledby="team-create-heading">
+      <div id="team-invite-banner" class="invite-banner invite-banner-card is-hidden" role="status" aria-live="polite">
+        <p id="team-invite-msg" class="invite-banner-msg"></p>
+        <div class="invite-banner-row">
+          <input id="team-invite-url" class="invite-url-input" type="text" readonly aria-label="Invite link">
+          <button id="team-invite-copy" type="button" class="button-secondary">Copy link</button>
+        </div>
+      </div>
+
+      <section class="team-directory-card" aria-labelledby="team-directory-heading">
+        <h2 id="team-directory-heading" class="sr-only">Team directory</h2>
+        <div class="table-container">
+          <table class="team-table">
+            <caption class="sr-only">Workspace team members</caption>
+            <thead>
+              <tr>
+                <th scope="col">Name</th>
+                <th scope="col">Username</th>
+                <th scope="col">Role</th>
+                {{if .IsAdmin}}<th scope="col" class="col-actions">Actions</th>{{end}}
+              </tr>
+            </thead>
+            <tbody id="team-tbody">
+              <tr>
+                <td colspan="{{if .IsAdmin}}4{{else}}3{{end}}" class="empty-cell">Loading team members…</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        {{if .IsAdmin}}
+        <div id="team-deactivated-section" class="team-deactivated is-hidden">
+          <button type="button" id="team-deactivated-toggle" class="team-deactivated-toggle" aria-expanded="false" aria-controls="team-deactivated-list"></button>
+          <div id="team-deactivated-list" class="team-deactivated-list" hidden></div>
+        </div>
+        {{end}}
+      </section>
+    </main>
+
+    <dialog id="team-invite-modal" class="modal modal-compact" aria-labelledby="team-create-heading">
+      <div class="modal-card">
+        <div class="modal-header">
           {{if .IsAdmin}}
-          <h2 id="team-create-heading">Add team member</h2>
-          <p class="note">An invite email will be sent so the member can set their own password.</p>
+          <h2 id="team-create-heading">Invite team member</h2>
           {{else}}
           <h2 id="team-create-heading">Add contractor</h2>
-          <p class="note">Inspectors can invite contractor accounts. They will set their own password from the invite link.</p>
           {{end}}
-          <p id="team-create-error" class="form-error is-hidden" role="alert"></p>
-          <form id="team-create-form" novalidate>
-            <div class="form-grid">
-              <div class="field">
-                <label for="team-display-name">Display name</label>
-                <input id="team-display-name" name="display_name" type="text" maxlength="100" placeholder="e.g. Jordan Rivera" required>
-              </div>
-              <div class="field">
-                <label for="team-username">Username</label>
-                <input id="team-username" name="username" type="text" maxlength="80" placeholder="e.g. jrivera" required>
-              </div>
-              <div class="field">
-                <label for="team-email">Email</label>
-                <input id="team-email" name="email" type="email" maxlength="120" placeholder="e.g. jordan@company.com" required>
-              </div>
-              {{if .IsAdmin}}
-              <div class="field">
-                <label for="team-role">Role</label>
-                <select id="team-role" name="role" required>
-                  <option value="inspector">Inspector — Full access &amp; verification</option>
-                  <option value="contractor" selected>Contractor — Fix defects, upload photos &amp; notes</option>
-                  <option value="viewer">Viewer — Read-only access</option>
-                </select>
-              </div>
-              {{else}}
-              <input type="hidden" id="team-role" name="role" value="contractor">
-              {{end}}
-            </div>
-            <div class="form-actions">
-              <button id="team-create-submit" class="button" type="submit">Send invite <span aria-hidden="true">→</span></button>
-            </div>
-          </form>
-        </section>
-
-        <section aria-labelledby="team-directory-heading">
-          <div id="team-invite-banner" class="invite-banner is-hidden" role="status" aria-live="polite">
-            <p id="team-invite-msg" class="invite-banner-msg"></p>
-            <div class="invite-banner-row">
-              <input id="team-invite-url" class="invite-url-input" type="text" readonly aria-label="Invite link">
-              <button id="team-invite-copy" type="button" class="button-secondary">Copy link</button>
-            </div>
+          <button type="button" id="team-invite-close" class="icon-button" aria-label="Close invite dialog">×</button>
+        </div>
+        <p id="team-create-error" class="form-error is-hidden" role="alert"></p>
+        <form id="team-create-form" class="modal-form" novalidate>
+          <div class="field">
+            <label for="team-display-name">Display name</label>
+            <input id="team-display-name" name="display_name" type="text" maxlength="100" placeholder="e.g. Jordan Rivera" required>
           </div>
-          <div class="panel-heading">
-            <h2 id="team-directory-heading">Team directory</h2>
-            <span id="team-count" class="note">Loading…</span>
+          <div class="field">
+            <label for="team-username">Username</label>
+            <input id="team-username" name="username" type="text" maxlength="80" placeholder="e.g. jrivera" required>
           </div>
-          <div class="table-container">
-            <table class="team-table">
-              <caption class="sr-only">Workspace team members</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Name</th>
-                  <th scope="col">Username</th>
-                  <th scope="col">Role</th>
-                  {{if .IsAdmin}}<th scope="col" class="col-actions">Actions</th>{{end}}
-                </tr>
-              </thead>
-              <tbody id="team-tbody">
-                <tr>
-                  <td colspan="{{if .IsAdmin}}4{{else}}3{{end}}" class="empty-cell">Loading team members…</td>
-                </tr>
-              </tbody>
-            </table>
+          <div class="field">
+            <label for="team-email">Email</label>
+            <input id="team-email" name="email" type="email" maxlength="120" placeholder="e.g. jordan@company.com" required>
           </div>
           {{if .IsAdmin}}
-          <div id="team-deactivated-section" class="team-deactivated is-hidden">
-            <button type="button" id="team-deactivated-toggle" class="team-deactivated-toggle" aria-expanded="false" aria-controls="team-deactivated-list"></button>
-            <div id="team-deactivated-list" class="team-deactivated-list" hidden></div>
+          <div class="field">
+            <label for="team-role">Role</label>
+            <select id="team-role" name="role" required>
+              <option value="inspector">Inspector — Full access &amp; verification</option>
+              <option value="contractor" selected>Contractor — Fix defects, upload photos &amp; notes</option>
+              <option value="viewer">Viewer — Read-only access</option>
+            </select>
           </div>
+          {{else}}
+          <input type="hidden" id="team-role" name="role" value="contractor">
           {{end}}
-        </section>
+          <div class="modal-footer">
+            <button type="button" id="team-invite-cancel" class="button-secondary">Cancel</button>
+            <button id="team-create-submit" class="button" type="submit">Send invite</button>
+          </div>
+        </form>
       </div>
-    </main>
+    </dialog>
 
 {{template "app_shell_end" .}}
   </body>

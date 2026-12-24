@@ -2,7 +2,9 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"html/template"
 	"log/slog"
 	"mime"
@@ -94,6 +96,7 @@ type ReportFloorPlan struct {
 type ReportDefect struct {
 	Defect        model.Defect
 	Photos        []model.Photo
+	OmittedPhotos int
 	Notes         []model.Note
 	FloorPlanName string
 }
@@ -143,6 +146,43 @@ func (p *Pages) Home(w http.ResponseWriter, r *http.Request) {
 	p.Overview(w, r)
 }
 
+type overviewData struct {
+	pageBase
+	Summary           model.Summary
+	Recent            []model.Defect
+	AssignedOpenCount int
+	CategoryBreakdown []model.CategoryBreakdown
+}
+
+func (p *Pages) buildOverviewData(ctx context.Context, base pageBase) (overviewData, error) {
+	summary, err := p.defects.SummaryByProject(ctx, base.ActiveProject.ID)
+	if err != nil {
+		return overviewData{}, err
+	}
+	recent, err := p.defects.ListFiltered(ctx, model.DefectFilter{ProjectID: base.ActiveProject.ID, Limit: 5})
+	if err != nil {
+		return overviewData{}, err
+	}
+	if len(recent) > 5 {
+		recent = recent[:5]
+	}
+	assignedOpenCount, err := p.defects.CountAssignedOpenByProject(ctx, base.ActiveProject.ID, base.User.DisplayName, base.User.Username)
+	if err != nil {
+		return overviewData{}, err
+	}
+	categoryBreakdown, err := p.defects.CategoryBreakdownByProject(ctx, base.ActiveProject.ID)
+	if err != nil {
+		return overviewData{}, err
+	}
+	return overviewData{
+		pageBase:          base,
+		Summary:           summary,
+		Recent:            recent,
+		AssignedOpenCount: assignedOpenCount,
+		CategoryBreakdown: categoryBreakdown,
+	}, nil
+}
+
 func (p *Pages) Overview(w http.ResponseWriter, r *http.Request) {
 	base, err := p.newPageBase(r)
 	if err != nil {
@@ -152,30 +192,13 @@ func (p *Pages) Overview(w http.ResponseWriter, r *http.Request) {
 	}
 	base.ActiveNav = "overview"
 	base.PageTitle = "Overview"
-	summary, err := p.defects.SummaryByProject(r.Context(), base.ActiveProject.ID)
+	data, err := p.buildOverviewData(r.Context(), base)
 	if err != nil {
 		slog.Error("load overview failed", "error", err)
 		http.Error(w, "Unable to load overview", http.StatusInternalServerError)
 		return
 	}
-	recent, err := p.defects.ListFiltered(r.Context(), model.DefectFilter{ProjectID: base.ActiveProject.ID})
-	if err != nil {
-		slog.Error("load recent defects failed", "error", err)
-		http.Error(w, "Unable to load overview", http.StatusInternalServerError)
-		return
-	}
-	if len(recent) > 5 {
-		recent = recent[:5]
-	}
-	p.render(w, r, "index.html", http.StatusOK, struct {
-		pageBase
-		Summary model.Summary
-		Recent  []model.Defect
-	}{
-		pageBase: base,
-		Summary:  summary,
-		Recent:   recent,
-	})
+	p.render(w, r, "index.html", http.StatusOK, data)
 }
 
 func (p *Pages) Defects(w http.ResponseWriter, r *http.Request) {
@@ -223,6 +246,8 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	filter.ProjectID = base.ActiveProject.ID
+	filter.Limit = -1
+	filter.Offset = 0
 	defects, err := p.defects.ListFiltered(r.Context(), filter)
 	if errors.Is(err, service.ErrInvalidFilter) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
@@ -233,9 +258,32 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Unable to load report", http.StatusInternalServerError)
 		return
 	}
+	totalCount, err := p.defects.CountFiltered(r.Context(), filter)
+	if err != nil {
+		slog.Error("count report defects failed", "error", err)
+		http.Error(w, "Unable to load report", http.StatusInternalServerError)
+		return
+	}
 	plans, err := p.defects.ListFloorPlansByProject(r.Context(), base.ActiveProject.ID)
 	if err != nil {
 		slog.Error("load report floor plans failed", "error", err)
+		http.Error(w, "Unable to load report", http.StatusInternalServerError)
+		return
+	}
+
+	defectIDs := make([]int, len(defects))
+	for i, d := range defects {
+		defectIDs[i] = d.ID
+	}
+	photosByDefect, err := p.defects.ListPhotosByDefectIDs(r.Context(), defectIDs)
+	if err != nil {
+		slog.Error("load report defect photos failed", "error", err)
+		http.Error(w, "Unable to load report", http.StatusInternalServerError)
+		return
+	}
+	notesByDefect, err := p.defects.ListNotesByDefectIDs(r.Context(), defectIDs)
+	if err != nil {
+		slog.Error("load report defect notes failed", "error", err)
 		http.Error(w, "Unable to load report", http.StatusInternalServerError)
 		return
 	}
@@ -245,10 +293,16 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 		planByID[fp.ID] = fp
 	}
 
+	const maxPrintDefectPhotos = 6
+	const maxPrintTotalPhotos = 120
+	const maxPrintTotalPhotoBytes int64 = 64 << 20
+
 	pinsByPlan := make(map[int64][]model.Defect)
 	reportDefects := make([]ReportDefect, 0, len(defects))
 	var summary model.Summary
 	summary.Total = len(defects)
+	var totalPhotos int
+	var totalPhotoBytes int64
 
 	for _, d := range defects {
 		switch d.Status {
@@ -268,17 +322,28 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 			summary.Overdue++
 		}
 
-		photos, err := p.defects.ListPhotos(r.Context(), d.ID)
-		if err != nil {
-			slog.Error("load report defect photos failed", "defect_id", d.ID, "error", err)
-			http.Error(w, "Unable to load report", http.StatusInternalServerError)
-			return
+		allPhotos := photosByDefect[d.ID]
+		includedPhotos := make([]model.Photo, 0, min(len(allPhotos), maxPrintDefectPhotos))
+		for _, ph := range allPhotos {
+			if len(includedPhotos) >= maxPrintDefectPhotos || totalPhotos >= maxPrintTotalPhotos {
+				break
+			}
+			sizeBytes := ph.SizeBytes
+			if sizeBytes < 0 {
+				sizeBytes = 0
+			}
+			if totalPhotoBytes+sizeBytes > maxPrintTotalPhotoBytes {
+				continue
+			}
+			includedPhotos = append(includedPhotos, ph)
+			totalPhotos++
+			totalPhotoBytes += sizeBytes
 		}
-		notes, err := p.defects.ListNotes(r.Context(), d.ID)
-		if err != nil {
-			slog.Error("load report defect notes failed", "defect_id", d.ID, "error", err)
-			http.Error(w, "Unable to load report", http.StatusInternalServerError)
-			return
+		omittedPhotos := len(allPhotos) - len(includedPhotos)
+
+		notes := notesByDefect[d.ID]
+		if notes == nil {
+			notes = make([]model.Note, 0)
 		}
 		var fpName string
 		if d.FloorPlanID > 0 {
@@ -289,7 +354,8 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 		}
 		reportDefects = append(reportDefects, ReportDefect{
 			Defect:        d,
-			Photos:        photos,
+			Photos:        includedPhotos,
+			OmittedPhotos: omittedPhotos,
 			Notes:         notes,
 			FloorPlanName: fpName,
 		})
@@ -305,11 +371,16 @@ func (p *Pages) Report(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	filterSummary := buildFilterSummary(filter)
+	if totalCount > len(defects) {
+		filterSummary += fmt.Sprintf(" · Showing latest %d of %d matching defects", len(defects), totalCount)
+	}
+
 	p.render(w, r, "report.html", http.StatusOK, reportData{
 		pageBase:      base,
 		Summary:       summary,
 		GeneratedAt:   time.Now().UTC().Format("2006-01-02 15:04 UTC"),
-		FilterSummary: buildFilterSummary(filter),
+		FilterSummary: filterSummary,
 		FloorPlans:    reportPlans,
 		Defects:       reportDefects,
 	})

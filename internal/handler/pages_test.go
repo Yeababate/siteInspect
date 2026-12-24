@@ -261,6 +261,9 @@ func TestLandingPageStates(t *testing.T) {
 	if !strings.Contains(body, `href="/login"`) {
 		t.Fatalf("expected login CTA after setup, got:\n%s", body)
 	}
+	if strings.Count(body, `href="/login"`) != 1 {
+		t.Fatalf("expected exactly 1 login link (in navbar) after setup, got %d:\n%s", strings.Count(body, `href="/login"`), body)
+	}
 	if strings.Contains(body, `href="/setup"`) {
 		t.Fatalf("unexpected setup CTA after setup")
 	}
@@ -288,6 +291,11 @@ func TestLandingPageStates(t *testing.T) {
 	for _, want := range []string{
 		`Total Control of Your Site`,
 		`Precision defect tracking from first inspection to final sign-off.`,
+		`Project Leadership`,
+		`Site Inspection`,
+		`Field Execution`,
+		`Client Visibility`,
+		`&copy; 2026 SITEINSPECT`,
 		`class="sa-footer-minimal"`,
 		`src="/static/video/hero.mp4"`,
 		`poster="/static/img/hero-poster.avif"`,
@@ -297,8 +305,6 @@ func TestLandingPageStates(t *testing.T) {
 		`data-tab-panel="0"`,
 		`id="sa-nav-toggle"`,
 		`id="sa-nav-menu"`,
-		`data-coord-x`,
-		`data-coord-y`,
 	} {
 		if !strings.Contains(body, want) {
 			t.Fatalf("landing page missing %q", want)
@@ -307,6 +313,14 @@ func TestLandingPageStates(t *testing.T) {
 	for _, forbiddenLanding := range []string{
 		`>Open</a>`,
 		`Built for site walks, snagging, and clean handover.`,
+		`sa-blink-dot`,
+		`sa-dot"`,
+		`>Admins<`,
+		`sa-footer-minimal-link`,
+		`data-coord-x`,
+		`data-coord-y`,
+		`data-video-toggle`,
+		`Pause video`,
 	} {
 		if strings.Contains(body, forbiddenLanding) {
 			t.Fatalf("landing page unexpectedly contained %q", forbiddenLanding)
@@ -412,19 +426,31 @@ func TestSidebarShellRenderedOnAppPages(t *testing.T) {
 				}
 			}
 			if tc.name == "defects" {
-				if !strings.Contains(body, `id="export-pdf"`) {
-					t.Fatalf("defects missing id=\"export-pdf\"")
+				for _, want := range []string{
+					`id="export-menu"`,
+					`id="export-pdf"`,
+					`id="export-csv"`,
+					`id="export-print"`,
+					`/api/defects/export.csv`,
+					`/reports/print`,
+					`id="offline-outbox-bar"`,
+				} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("defects missing %s", want)
+					}
 				}
 			}
-			for _, forbidden := range []string{
+			forbidden := []string{
 				`Resources`,
 				`Landing page`,
-				`/reports/print`,
-				`export-csv`,
 				`print-report-btn`,
-			} {
-				if strings.Contains(body, forbidden) {
-					t.Fatalf("%s unexpectedly contained %q", tc.name, forbidden)
+			}
+			if tc.name != "defects" {
+				forbidden = append(forbidden, `/reports/print`, `export-csv`)
+			}
+			for _, f := range forbidden {
+				if strings.Contains(body, f) {
+					t.Fatalf("%s unexpectedly contained %q", tc.name, f)
 				}
 			}
 		})
@@ -455,15 +481,30 @@ func TestSidebarShellRenderedOnAppPages(t *testing.T) {
 				if strings.Contains(body, `href="/team"`) {
 					t.Fatalf("%s unexpectedly showed /team link to contractor", tc.name)
 				}
-				for _, forbidden := range []string{
+				if tc.name == "defects" {
+					for _, want := range []string{
+						`id="export-menu"`,
+						`id="export-pdf"`,
+						`id="export-csv"`,
+						`id="export-print"`,
+						`id="offline-outbox-bar"`,
+					} {
+						if !strings.Contains(body, want) {
+							t.Fatalf("%s missing %s", tc.name, want)
+						}
+					}
+				}
+				forbidden := []string{
 					`Resources`,
 					`Landing page`,
-					`/reports/print`,
-					`export-csv`,
 					`print-report-btn`,
-				} {
-					if strings.Contains(body, forbidden) {
-						t.Fatalf("%s unexpectedly contained %q", tc.name, forbidden)
+				}
+				if tc.name != "defects" {
+					forbidden = append(forbidden, `/reports/print`, `export-csv`)
+				}
+				for _, f := range forbidden {
+					if strings.Contains(body, f) {
+						t.Fatalf("%s unexpectedly contained %q", tc.name, f)
 					}
 				}
 			})
@@ -718,9 +759,17 @@ func TestTeamPageAdminVsInspectorAndPasswordEye(t *testing.T) {
 			if tc.wantID != "" && !strings.Contains(body, tc.wantID) {
 				t.Fatalf("%s missing %s", tc.name, tc.wantID)
 			}
-			for _, forbidden := range []string{`export-csv`, `/reports/print`} {
-				if strings.Contains(body, forbidden) {
-					t.Fatalf("%s unexpectedly contained %q", tc.name, forbidden)
+			if tc.name == "defects" {
+				for _, want := range []string{`id="export-menu"`, `id="export-csv"`, `id="export-print"`, `/reports/print`} {
+					if !strings.Contains(body, want) {
+						t.Fatalf("%s missing %s", tc.name, want)
+					}
+				}
+			} else {
+				for _, forbidden := range []string{`export-csv`, `/reports/print`} {
+					if strings.Contains(body, forbidden) {
+						t.Fatalf("%s unexpectedly contained %q", tc.name, forbidden)
+					}
 				}
 			}
 		})
@@ -875,6 +924,84 @@ func TestDefectsPagePWAManifestMobileNavAndCameraCapture(t *testing.T) {
 		} {
 			if strings.Contains(body, forbidden) {
 				t.Fatalf("viewer /defects unexpectedly contained %q", forbidden)
+			}
+		}
+	})
+}
+
+func TestDefectsPageBulkActionBarAndShortcutHints(t *testing.T) {
+	repo, err := repository.Open(filepath.Join(t.TempDir(), "bulk_bar.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer repo.Close()
+
+	pages, err := New(service.New(repo), "../../templates")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	inspector := model.User{
+		ID:          1,
+		Username:    "inspector",
+		DisplayName: "Alex Inspector",
+		Role:        model.RoleInspector,
+		Active:      true,
+	}
+	contractor := model.User{
+		ID:          2,
+		Username:    "contractor",
+		DisplayName: "Bob Contractor",
+		Role:        model.RoleContractor,
+		Active:      true,
+	}
+
+	t.Run("inspector renders bulk action bar and keyboard hints", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/defects", nil)
+		req = req.WithContext(auth.WithUser(req.Context(), inspector))
+		rr := httptest.NewRecorder()
+		pages.Defects(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+		}
+		body := rr.Body.String()
+		for _, want := range []string{
+			`id="bulk-action-bar"`,
+			`id="bulk-select-all"`,
+			`id="bulk-selected-count"`,
+			`data-bulk-status="In progress"`,
+			`data-bulk-status="Ready for review"`,
+			`data-bulk-status="Resolved"`,
+			`id="bulk-clear-btn"`,
+			`class="kbd-hints"`,
+			`<kbd>/</kbd> Search`,
+			`<kbd>N</kbd> New`,
+		} {
+			if !strings.Contains(body, want) {
+				t.Fatalf("inspector /defects missing %q", want)
+			}
+		}
+	})
+
+	t.Run("contractor omits bulk action bar and new-defect shortcut hint", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/defects", nil)
+		req = req.WithContext(auth.WithUser(req.Context(), contractor))
+		rr := httptest.NewRecorder()
+		pages.Defects(rr, req)
+		if rr.Code != http.StatusOK {
+			t.Fatalf("status = %d: %s", rr.Code, rr.Body.String())
+		}
+		body := rr.Body.String()
+		if !strings.Contains(body, `class="kbd-hints"`) || !strings.Contains(body, `<kbd>/</kbd> Search`) {
+			t.Fatalf("contractor /defects missing search shortcut hint")
+		}
+		for _, forbidden := range []string{
+			`id="bulk-action-bar"`,
+			`id="bulk-select-all"`,
+			`<kbd>N</kbd> New`,
+		} {
+			if strings.Contains(body, forbidden) {
+				t.Fatalf("contractor /defects unexpectedly contained %q", forbidden)
 			}
 		}
 	})

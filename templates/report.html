@@ -7,6 +7,7 @@
     <meta name="csrf-token" content="{{.CSRF}}">
     <title>Snagging Report — {{if .ActiveProject.Name}}{{.ActiveProject.Name}} — {{end}}SiteInspect</title>
     <link rel="icon" type="image/svg+xml" href="/static/img/logo.svg">
+    <link rel="apple-touch-icon" href="/static/img/apple-touch-icon.png">
     <link rel="stylesheet" href="/static/css/style.css">
     <script src="/static/js/report.js" defer></script>
   </head>
@@ -42,7 +43,7 @@
         <dl class="report-meta">
           <div>
             <dt>Generated</dt>
-            <dd>{{.GeneratedAt}}</dd>
+            <dd><time class="js-local-time" data-utc="{{.GeneratedAt}}">{{.GeneratedAt}}</time></dd>
           </div>
           <div>
             <dt>Prepared by</dt>
@@ -171,11 +172,14 @@
           <div class="report-photos-grid">
             {{range .Photos}}
             <figure class="report-photo-item">
-              <img src="/api/defects/{{$defectID}}/photos/{{.ID}}" alt="{{.Filename}}">
+              <img src="/api/defects/{{$defectID}}/photos/{{.ID}}" alt="{{.Filename}}" loading="lazy">
               {{if .Filename}}<figcaption>{{.Filename}}</figcaption>{{end}}
             </figure>
             {{end}}
           </div>
+          {{end}}
+          {{if gt .OmittedPhotos 0}}
+          <p class="note">+ {{.OmittedPhotos}} additional {{if eq .OmittedPhotos 1}}photo{{else}}photos{{end}} omitted to keep print report fast — open this defect in SiteInspect to view all.</p>
           {{end}}
 
           {{if .Notes}}
@@ -186,7 +190,7 @@
               <li data-kind="{{.Kind}}">
                 <div class="report-note-head">
                   <strong>{{if .Author}}{{.Author}}{{else}}System{{end}}</strong>
-                  <span class="note-time">{{.CreatedAt}}</span>
+                  <time class="note-time js-local-time" data-utc="{{.CreatedAt}}">{{.CreatedAt}}</time>
                 </div>
                 <p>{{.Body}}</p>
               </li>

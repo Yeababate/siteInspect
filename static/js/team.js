@@ -17,6 +17,10 @@
 
   const teamCount = document.getElementById('team-count');
   const teamStatus = document.getElementById('team-status');
+  const inviteModal = document.getElementById('team-invite-modal');
+  const openInviteBtn = document.getElementById('team-open-invite');
+  const closeInviteBtn = document.getElementById('team-invite-close');
+  const cancelInviteBtn = document.getElementById('team-invite-cancel');
   const createForm = document.getElementById('team-create-form');
   const createError = document.getElementById('team-create-error');
   const createSubmit = document.getElementById('team-create-submit');
@@ -37,7 +41,12 @@
   let lastDeactivatedCount = 0;
 
   function showToast(message, tone) {
-    if (!toastRegion || !message) return;
+    if (!message) return;
+    if (window.SiteInspect && typeof window.SiteInspect.showToast === 'function') {
+      window.SiteInspect.showToast(message, tone);
+      return;
+    }
+    if (!toastRegion) return;
     const safeTone = tone === 'success' || tone === 'error' ? tone : 'info';
 
     while (toastRegion.children.length >= MAX_TOASTS) {
@@ -55,6 +64,17 @@
         toast.remove();
       }
     }, TOAST_DURATION_MS);
+  }
+
+  function formatNetworkError(err, fallback) {
+    const si = window.SiteInspect;
+    if (si && typeof si.isNetworkError === 'function' && si.isNetworkError(err)) {
+      return si.OFFLINE_ERROR_MSG || fallback;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return (si && si.OFFLINE_ERROR_MSG) || fallback;
+    }
+    return fallback;
   }
 
   function showBanner(message, isError) {
@@ -151,9 +171,10 @@
         'success'
       );
       await loadUsers();
-    } catch (_) {
-      showBanner('Network error while updating account status.', true);
-      showToast('Network error while updating account status.', 'error');
+    } catch (err) {
+      const msg = formatNetworkError(err, 'Network error while updating account status.');
+      showBanner(msg, true);
+      showToast(msg, 'error');
       btn.disabled = false;
     }
   }
@@ -336,8 +357,11 @@
 
       const users = Array.isArray(payload && payload.users) ? payload.users : [];
       renderUsers(users);
-    } catch (_) {
-      showBanner('Unable to reach the server to load team members.', true);
+    } catch (err) {
+      showBanner(
+        formatNetworkError(err, 'Unable to reach the server to load team members.'),
+        true
+      );
     }
   }
 
@@ -378,6 +402,40 @@
         inviteUrlInput.focus();
         inviteUrlInput.select();
         showToast('Select and copy the invite link above.', 'info');
+      }
+    });
+  }
+
+  function openInviteModal() {
+    if (!inviteModal) return;
+    setError(createError, '');
+    if (!inviteModal.open) {
+      inviteModal.showModal();
+    }
+    if (displayNameInput) {
+      displayNameInput.focus();
+    }
+  }
+
+  function closeInviteModal() {
+    if (inviteModal && inviteModal.open) {
+      inviteModal.close();
+    }
+  }
+
+  if (openInviteBtn) {
+    openInviteBtn.addEventListener('click', openInviteModal);
+  }
+  if (closeInviteBtn) {
+    closeInviteBtn.addEventListener('click', closeInviteModal);
+  }
+  if (cancelInviteBtn) {
+    cancelInviteBtn.addEventListener('click', closeInviteModal);
+  }
+  if (inviteModal) {
+    inviteModal.addEventListener('click', (event) => {
+      if (event.target === inviteModal) {
+        closeInviteModal();
       }
     });
   }
@@ -456,6 +514,7 @@
         if (roleSelect) {
           roleSelect.value = 'contractor';
         }
+        closeInviteModal();
 
         if (payload && typeof payload.invite_url === 'string' && payload.invite_url) {
           if (payload.email_sent) {
@@ -476,8 +535,11 @@
           showToast('Added ' + displayName + ' to the team.', 'success');
         }
         await loadUsers();
-      } catch (_) {
-        setError(createError, 'Network error while creating team member.');
+      } catch (err) {
+        setError(
+          createError,
+          formatNetworkError(err, 'Network error while creating team member.')
+        );
       } finally {
         if (createSubmit) {
           createSubmit.disabled = false;
