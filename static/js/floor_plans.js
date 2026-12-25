@@ -3,7 +3,8 @@
 
   const TOAST_DURATION_MS = 3500;
   const MAX_TOASTS = 4;
-  const MIN_ZOOM = 0.4;
+  const BASE_MIN_ZOOM = 0.1;
+  const FLOOR_MIN_ZOOM = 0.04;
   const MAX_ZOOM = 5.0;
   const ZOOM_STEP = 1.25;
   const ALLOWED_PLAN_TYPES = new Set([
@@ -19,7 +20,16 @@
   // ---------------------------------------------------------------------------
   const toastRegion = document.getElementById('toast-region');
 
+  function getSiteInspect() {
+    return typeof window !== 'undefined' && window.SiteInspect ? window.SiteInspect : null;
+  }
+
   function showToast(message, tone) {
+    const si = getSiteInspect();
+    if (si && typeof si.showToast === 'function') {
+      si.showToast(message, tone);
+      return;
+    }
     if (!toastRegion || !message) return;
     const safeTone = tone === 'success' || tone === 'error' ? tone : 'info';
 
@@ -49,6 +59,26 @@
     if (n < 1024) return n + ' B';
     if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
     return (n / (1024 * 1024)).toFixed(1) + ' MB';
+  }
+
+  function formatShortTime(ts) {
+    const si = getSiteInspect();
+    if (si && typeof si.formatShortTime === 'function') {
+      return si.formatShortTime(ts);
+    }
+    const n = Number(ts);
+    if (!Number.isFinite(n)) return '';
+    const date = new Date(n);
+    if (Number.isNaN(date.getTime())) return '';
+    try {
+      return date.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    } catch (_) {
+      return (
+        String(date.getHours()).padStart(2, '0') +
+        ':' +
+        String(date.getMinutes()).padStart(2, '0')
+      );
+    }
   }
 
   function clamp(value, min, max) {
@@ -102,7 +132,31 @@
   const isContractor = userRole === 'contractor';
   const isViewer = userRole === 'viewer';
 
+  const OFFLINE_ERROR_MSG =
+    'Connection lost — your notes are still here. Check your signal and tap again to retry.';
+
+  function isNetworkError(err) {
+    const si = getSiteInspect();
+    if (si && typeof si.isNetworkError === 'function') {
+      return si.isNetworkError(err);
+    }
+    if (err && err.name === 'AbortError') {
+      return false;
+    }
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      return true;
+    }
+    if (!err) return false;
+    if (err.isNetworkError) return true;
+    if (err.status) return false;
+    return err.name === 'TypeError';
+  }
+
   async function apiFetch(url, options) {
+    const si = getSiteInspect();
+    if (si && typeof si.apiFetch === 'function') {
+      return si.apiFetch(url, options);
+    }
     const opts = options || {};
     const method = (opts.method || 'GET').toUpperCase();
     const isFormData = typeof FormData !== 'undefined' && opts.body instanceof FormData;
@@ -131,7 +185,24 @@
       fetchOpts.body = isFormData ? opts.body : JSON.stringify(opts.body);
     }
 
-    const response = await fetch(url, fetchOpts);
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+      const offlineErr = new Error(OFFLINE_ERROR_MSG);
+      offlineErr.isNetworkError = true;
+      throw offlineErr;
+    }
+
+    let response;
+    try {
+      response = await fetch(url, fetchOpts);
+    } catch (fetchErr) {
+      if (fetchErr && fetchErr.name === 'AbortError') {
+        throw fetchErr;
+      }
+      const netErr = new Error(OFFLINE_ERROR_MSG);
+      netErr.isNetworkError = true;
+      netErr.cause = fetchErr;
+      throw netErr;
+    }
     if (response.status === 204) {
       return null;
     }
@@ -155,13 +226,64 @@
     return payload;
   }
 
+  function uploadFloorPlanWithProgress(formData, onProgress) {
+    const si = getSiteInspect();
+    if (si && typeof si.uploadWithProgress === 'function') {
+      return si.uploadWithProgress('/api/floor-plans', formData, { onProgress });
+    }
+    return apiFetch('/api/floor-plans', {
+      method: 'POST',
+      body: formData,
+    });
+  }
+
+  const fallbackDraftStore = {
+    save(key, data) {
+      if (!key || typeof window === 'undefined') return false;
+      try {
+        window.localStorage.setItem('siteinspect_draft:' + key, JSON.stringify(data));
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+    load(key) {
+      if (!key || typeof window === 'undefined') return null;
+      try {
+        const raw = window.localStorage.getItem('siteinspect_draft:' + key);
+        return raw === null ? null : JSON.parse(raw);
+      } catch (_) {
+        return null;
+      }
+    },
+    clear(key) {
+      if (!key || typeof window === 'undefined') return false;
+      try {
+        window.localStorage.removeItem('siteinspect_draft:' + key);
+        return true;
+      } catch (_) {
+        return false;
+      }
+    },
+  };
+
+  function getDraftStore() {
+    const si = getSiteInspect();
+    if (si && si.draftStore) {
+      return si.draftStore;
+    }
+    return fallbackDraftStore;
+  }
+
   // ---------------------------------------------------------------------------
   // 3. DOM References
   // ---------------------------------------------------------------------------
   const toggleUploadBtn = document.getElementById('fp-toggle-upload');
   const emptyUploadBtn = document.getElementById('fp-empty-upload-btn');
+  const uploadModal = document.getElementById('fp-upload-modal');
   const uploadPanel = document.getElementById('fp-upload-panel');
   const uploadCloseBtn = document.getElementById('fp-upload-close');
+  const uploadCancelBtn = document.getElementById('fp-upload-cancel');
   const uploadForm = document.getElementById('fp-upload-form');
   const uploadError = document.getElementById('fp-upload-error');
   const uploadNameInput = document.getElementById('fp-name');
@@ -169,6 +291,10 @@
   const dropzone = document.getElementById('fp-dropzone');
   const fileInput = document.getElementById('fp-file-input');
   const fileSelectedLabel = document.getElementById('fp-file-selected');
+  const uploadProgressWrap = document.getElementById('fp-upload-progress-wrap');
+  const uploadProgressLabel = document.getElementById('fp-upload-progress-label');
+  const uploadProgressPct = document.getElementById('fp-upload-progress-pct');
+  const uploadProgressBar = document.getElementById('fp-upload-progress');
   const uploadStatusLabel = document.getElementById('fp-upload-status');
   const uploadSubmitBtn = document.getElementById('fp-upload-submit');
 
@@ -185,6 +311,7 @@
   const zoomResetBtn = document.getElementById('fp-zoom-reset');
   const zoomLevelEl = document.getElementById('fp-zoom-level');
   const pinModeBtn = document.getElementById('fp-pin-mode-btn');
+  const unpinnedSelect = document.getElementById('fp-unpinned-select');
 
   const filterStatus = document.getElementById('fp-filter-status');
   const filterPriority = document.getElementById('fp-filter-priority');
@@ -196,6 +323,7 @@
   const imageWrapper = document.getElementById('fp-image-wrapper');
   const planImage = document.getElementById('fp-plan-image');
   const pinsLayer = document.getElementById('fp-pins-layer');
+  const kbCrosshair = document.getElementById('fp-kb-crosshair');
   const canvasMeta = document.getElementById('fp-canvas-meta');
   const activePlanNameEl = document.getElementById('fp-active-plan-name');
   const activePlanStatsEl = document.getElementById('fp-active-plan-stats');
@@ -261,12 +389,14 @@
   let selectedDefectId = null;
   let deletingPlanId = null;
   let selectedUploadFile = null;
+  let isOfflineSnapshot = false;
 
   // Interaction mode: 'pan' | 'create-pin' | 'move-pin' | 'place-existing'
   let mode = 'pan';
   let pendingDefectId = null;
   let pendingCoords = null;
   let inspectorPhotoSeq = 0;
+  const kbCursor = { x: 0.5, y: 0.5, active: false };
 
   // Pan & Zoom state
   let scale = 1;
@@ -294,6 +424,25 @@
   // 5. Upload Panel
   // ---------------------------------------------------------------------------
   function setUploadPanelOpen(isOpen, shouldFocus) {
+    if (isOpen && isOfflineSnapshot) {
+      showToast('Offline snapshot is read-only. Reconnect to upload floor plans.', 'info');
+      return;
+    }
+    if (uploadModal) {
+      if (isOpen) {
+        showInlineError(uploadError, '');
+        if (!uploadModal.open) {
+          uploadModal.showModal();
+        }
+        if (shouldFocus && uploadNameInput) {
+          uploadNameInput.focus();
+        }
+      } else if (uploadModal.open) {
+        uploadModal.close();
+      }
+      return;
+    }
+
     if (!uploadPanel) return;
     uploadPanel.classList.toggle('is-collapsed', !isOpen);
     if (toggleUploadBtn) {
@@ -306,16 +455,33 @@
 
   function setSelectedUploadFile(file) {
     selectedUploadFile = file || null;
-    if (!fileSelectedLabel) return;
-    if (!selectedUploadFile) {
-      fileSelectedLabel.textContent = '';
-      return;
+    if (fileSelectedLabel) {
+      if (!selectedUploadFile) {
+        fileSelectedLabel.textContent = '';
+      } else {
+        const kind = isPdfFile(selectedUploadFile) ? 'PDF' : 'Image';
+        fileSelectedLabel.textContent =
+          selectedUploadFile.name + ' (' + kind + ' · ' + formatBytes(selectedUploadFile.size) + ')';
+      }
     }
-    const kind = isPdfFile(selectedUploadFile) ? 'PDF' : 'Image';
-    fileSelectedLabel.textContent =
-      selectedUploadFile.name + ' (' + kind + ' · ' + formatBytes(selectedUploadFile.size) + ')';
 
-    if (uploadNameInput && !uploadNameInput.value.trim() && selectedUploadFile.name) {
+    if (uploadStatusLabel) {
+      if (selectedUploadFile && isPdfFile(selectedUploadFile)) {
+        uploadStatusLabel.textContent =
+          'PDF selected — page 1 will be rendered as the floor plan sheet.';
+        uploadStatusLabel.classList.remove('is-hidden');
+      } else {
+        uploadStatusLabel.textContent = '';
+        uploadStatusLabel.classList.add('is-hidden');
+      }
+    }
+
+    if (
+      selectedUploadFile &&
+      uploadNameInput &&
+      !uploadNameInput.value.trim() &&
+      selectedUploadFile.name
+    ) {
       const stripped = selectedUploadFile.name.replace(/\.[^.]+$/, '').replace(/[_-]+/g, ' ').trim();
       if (stripped) {
         uploadNameInput.value = stripped.slice(0, 120);
@@ -325,8 +491,12 @@
 
   if (toggleUploadBtn) {
     toggleUploadBtn.addEventListener('click', () => {
-      const willOpen = uploadPanel && uploadPanel.classList.contains('is-collapsed');
-      setUploadPanelOpen(Boolean(willOpen), Boolean(willOpen));
+      if (uploadModal) {
+        setUploadPanelOpen(!uploadModal.open, true);
+      } else {
+        const willOpen = uploadPanel && uploadPanel.classList.contains('is-collapsed');
+        setUploadPanelOpen(Boolean(willOpen), Boolean(willOpen));
+      }
     });
   }
 
@@ -339,6 +509,20 @@
   if (uploadCloseBtn) {
     uploadCloseBtn.addEventListener('click', () => {
       setUploadPanelOpen(false, false);
+    });
+  }
+
+  if (uploadCancelBtn) {
+    uploadCancelBtn.addEventListener('click', () => {
+      setUploadPanelOpen(false, false);
+    });
+  }
+
+  if (uploadModal) {
+    uploadModal.addEventListener('click', (e) => {
+      if (e.target === uploadModal) {
+        setUploadPanelOpen(false, false);
+      }
     });
   }
 
@@ -417,6 +601,10 @@
         uploadSubmitBtn.disabled = true;
         uploadSubmitBtn.textContent = convertingPdf ? 'Converting PDF…' : 'Uploading…';
       }
+      if (uploadProgressBar) uploadProgressBar.value = 0;
+      if (uploadProgressPct) uploadProgressPct.textContent = '0%';
+      if (uploadProgressLabel) uploadProgressLabel.textContent = 'Uploading drawing…';
+      if (uploadProgressWrap) uploadProgressWrap.classList.remove('is-hidden');
       if (uploadStatusLabel) {
         uploadStatusLabel.textContent = convertingPdf
           ? 'Rendering PDF page 1 to a high-resolution floor plan image…'
@@ -425,9 +613,16 @@
       }
 
       try {
-        const data = await apiFetch('/api/floor-plans', {
-          method: 'POST',
-          body: formData,
+        const data = await uploadFloorPlanWithProgress(formData, (progress) => {
+          const pct = clamp(Number(progress && progress.percent) || 0, 0, 100);
+          if (uploadProgressBar) uploadProgressBar.value = pct;
+          if (uploadProgressPct) uploadProgressPct.textContent = pct + '%';
+          if (uploadProgressLabel) {
+            uploadProgressLabel.textContent =
+              pct >= 100 && convertingPdf
+                ? 'Rendering PDF page 1…'
+                : 'Uploading drawing…';
+          }
         });
         const created = data && data.floor_plan ? data.floor_plan : null;
         if (created) {
@@ -446,14 +641,20 @@
           'success'
         );
       } catch (err) {
-        const msg = (err && err.message) || 'Unable to upload floor plan.';
+        const msg = isNetworkError(err)
+          ? 'Connection lost during upload — check your signal and click "Upload plan" to retry.'
+          : (err && err.message) || 'Unable to upload floor plan.';
         showInlineError(uploadError, msg);
         showToast(msg, 'error');
       } finally {
         if (uploadSubmitBtn) {
           uploadSubmitBtn.disabled = false;
-          uploadSubmitBtn.textContent = 'Upload floor plan';
+          uploadSubmitBtn.textContent = 'Upload plan';
         }
+        if (uploadProgressWrap) uploadProgressWrap.classList.add('is-hidden');
+        if (uploadProgressBar) uploadProgressBar.value = 0;
+        if (uploadProgressPct) uploadProgressPct.textContent = '0%';
+        if (uploadProgressLabel) uploadProgressLabel.textContent = 'Uploading drawing…';
         if (uploadStatusLabel) {
           uploadStatusLabel.textContent = '';
           uploadStatusLabel.classList.add('is-hidden');
@@ -465,8 +666,91 @@
   // ---------------------------------------------------------------------------
   // 6. Mode Management (Pan / Create Pin / Move Pin / Place Existing Defect)
   // ---------------------------------------------------------------------------
+  function renderKbCrosshair() {
+    if (!kbCrosshair) return;
+    if (!kbCursor.active || mode === 'pan' || !activePlanId) {
+      kbCrosshair.classList.add('is-hidden');
+      return;
+    }
+    kbCrosshair.style.left = (kbCursor.x * 100).toFixed(2) + '%';
+    kbCrosshair.style.top = (kbCursor.y * 100).toFixed(2) + '%';
+    kbCrosshair.classList.remove('is-hidden');
+  }
+
+  function resetKbCrosshair() {
+    kbCursor.x = 0.5;
+    kbCursor.y = 0.5;
+    kbCursor.active = false;
+    if (kbCrosshair) {
+      kbCrosshair.classList.add('is-hidden');
+    }
+  }
+
+  function getModeBannerBaseText() {
+    if (mode === 'create-pin') {
+      return 'Tap drawing to place pin';
+    }
+    if (mode === 'move-pin' && pendingDefectId) {
+      const d = defectsById.get(pendingDefectId);
+      const label = d ? formatRef(d.id) + ' (' + d.title + ')' : formatRef(pendingDefectId);
+      return 'Tap drawing to move pin for ' + label;
+    }
+    if (mode === 'place-existing' && pendingDefectId) {
+      const d = defectsById.get(pendingDefectId);
+      const label = d ? formatRef(d.id) + ' — ' + d.title : formatRef(pendingDefectId);
+      return 'Tap drawing to place pin for ' + label;
+    }
+    return '';
+  }
+
+  function updateModeBannerText() {
+    if (!modeBannerText) return;
+    const base = getModeBannerBaseText();
+    if (!base) return;
+    if (kbCursor.active) {
+      const px = Math.round(kbCursor.x * 100);
+      const py = Math.round(kbCursor.y * 100);
+      modeBannerText.textContent =
+        base + ' · Crosshair at ' + px + '%, ' + py + '% (Enter to place)';
+    } else {
+      modeBannerText.textContent = base;
+    }
+  }
+
+  function renderUnpinnedSelect() {
+    if (!unpinnedSelect) return;
+    const unpinned = defects.filter((d) => !(Number(d.floor_plan_id) > 0));
+    const fragment = document.createDocumentFragment();
+
+    const placeholder = document.createElement('option');
+    placeholder.value = '';
+    placeholder.textContent =
+      unpinned.length > 0
+        ? 'Pin existing (' + unpinned.length + ' unpinned)…'
+        : 'All defects pinned';
+    fragment.appendChild(placeholder);
+
+    for (const d of unpinned) {
+      const opt = document.createElement('option');
+      opt.value = String(d.id);
+      const title = (d.title || 'Untitled').trim();
+      const shortTitle = title.length > 60 ? title.slice(0, 57) + '…' : title;
+      opt.textContent = formatRef(d.id) + ' — ' + shortTitle;
+      fragment.appendChild(opt);
+    }
+
+    unpinnedSelect.replaceChildren(fragment);
+    unpinnedSelect.value = '';
+    unpinnedSelect.disabled = isOfflineSnapshot || unpinned.length === 0 || !activePlanId;
+  }
+
   function setMode(nextMode, defectId) {
-    if (!isInspector && nextMode !== 'pan') {
+    resetKbCrosshair();
+
+    if ((!isInspector || isOfflineSnapshot) && nextMode !== 'pan') {
+      if (isOfflineSnapshot && nextMode !== 'pan') {
+        showToast('Offline snapshot is read-only. Reconnect to make changes.', 'info');
+      }
       mode = 'pan';
       pendingDefectId = null;
       return;
@@ -485,21 +769,9 @@
 
     if (!modeBanner || !modeBannerText) return;
 
-    if (mode === 'create-pin') {
-      modeBannerText.textContent =
-        'Drop new defect pin: click anywhere on the floor plan to place a new defect.';
-      modeBanner.classList.remove('is-hidden');
-    } else if (mode === 'move-pin' && pendingDefectId) {
-      const d = defectsById.get(pendingDefectId);
-      const label = d ? formatRef(d.id) + ' (' + d.title + ')' : formatRef(pendingDefectId);
-      modeBannerText.textContent =
-        'Move pin: click the new location on the floor plan for defect ' + label + '.';
-      modeBanner.classList.remove('is-hidden');
-    } else if (mode === 'place-existing' && pendingDefectId) {
-      const d = defectsById.get(pendingDefectId);
-      const label = d ? formatRef(d.id) + ' — ' + d.title : formatRef(pendingDefectId);
-      modeBannerText.textContent =
-        'Place pin for defect ' + label + ': select a floor plan and click where to pin it.';
+    const base = getModeBannerBaseText();
+    if (base) {
+      modeBannerText.textContent = base;
       modeBanner.classList.remove('is-hidden');
     } else {
       modeBanner.classList.add('is-hidden');
@@ -517,6 +789,19 @@
       } else {
         setMode('create-pin');
       }
+    });
+  }
+
+  if (unpinnedSelect) {
+    unpinnedSelect.addEventListener('change', () => {
+      const chosenId = Number(unpinnedSelect.value);
+      unpinnedSelect.value = '';
+      if (!chosenId) return;
+      if (!activePlanId) {
+        showToast('Upload or select a floor plan first.', 'info');
+        return;
+      }
+      setMode('place-existing', chosenId);
     });
   }
 
@@ -538,16 +823,45 @@
   // ---------------------------------------------------------------------------
   // 7. Pan & Zoom
   // ---------------------------------------------------------------------------
+  function computeFitScale() {
+    if (!canvasViewport || !planImage || !planImage.naturalWidth || !planImage.naturalHeight) {
+      return 1;
+    }
+    const vpRect = canvasViewport.getBoundingClientRect();
+    if (!vpRect || vpRect.width <= 0 || vpRect.height <= 0) {
+      return 1;
+    }
+    const pad = 32;
+    const availW = Math.max(100, vpRect.width - pad * 2);
+    const availH = Math.max(100, vpRect.height - pad * 2);
+    const imgW = planImage.offsetWidth || planImage.naturalWidth;
+    const imgH = planImage.offsetHeight || planImage.naturalHeight;
+    if (!imgW || !imgH) {
+      return 1;
+    }
+    return clamp(Math.min(availW / imgW, availH / imgH, 1), FLOOR_MIN_ZOOM, MAX_ZOOM);
+  }
+
+  function getMinZoom() {
+    return clamp(Math.min(BASE_MIN_ZOOM, computeFitScale() * 0.5), FLOOR_MIN_ZOOM, BASE_MIN_ZOOM);
+  }
+
   function applyTransform() {
     if (!canvasStage) return;
     canvasStage.style.transform =
       'translate(' + panX.toFixed(1) + 'px, ' + panY.toFixed(1) + 'px) scale(' + scale.toFixed(4) + ')';
     if (zoomLevelEl) {
-      zoomLevelEl.textContent = Math.round(scale * 100) + '%';
+      zoomLevelEl.textContent = Math.max(1, Math.round(scale * 100)) + '%';
     }
-    const invPinScale = clamp(1 / Math.pow(scale, 0.72), 0.45, 1.3);
+    const invPinScale = clamp(1 / Math.pow(scale, 0.75), 0.45, 3.5);
     if (pinsLayer) {
       pinsLayer.style.setProperty('--pin-scale', invPinScale.toFixed(3));
+    }
+    if (zoomOutBtn) {
+      zoomOutBtn.disabled = !activePlanId || scale <= getMinZoom() + 0.001;
+    }
+    if (zoomInBtn) {
+      zoomInBtn.disabled = !activePlanId || scale >= MAX_ZOOM - 0.001;
     }
   }
 
@@ -561,14 +875,17 @@
     }
 
     const vpRect = canvasViewport.getBoundingClientRect();
-    const pad = 32;
-    const availW = Math.max(100, vpRect.width - pad * 2);
-    const availH = Math.max(100, vpRect.height - pad * 2);
+    if (!vpRect || vpRect.width <= 0 || vpRect.height <= 0) {
+      scale = 1;
+      panX = 0;
+      panY = 0;
+      applyTransform();
+      return;
+    }
     const imgW = planImage.offsetWidth || planImage.naturalWidth;
     const imgH = planImage.offsetHeight || planImage.naturalHeight;
 
-    const fitScale = clamp(Math.min(availW / imgW, availH / imgH, 1), MIN_ZOOM, MAX_ZOOM);
-    scale = fitScale;
+    scale = computeFitScale();
     panX = (vpRect.width - imgW * scale) / 2;
     panY = (vpRect.height - imgH * scale) / 2;
     applyTransform();
@@ -580,7 +897,7 @@
     const cx = clientX !== undefined ? clientX - rect.left : rect.width / 2;
     const cy = clientY !== undefined ? clientY - rect.top : rect.height / 2;
 
-    const nextScale = clamp(scale * factor, MIN_ZOOM, MAX_ZOOM);
+    const nextScale = clamp(scale * factor, getMinZoom(), MAX_ZOOM);
     if (nextScale === scale) return;
 
     const ratio = nextScale / scale;
@@ -636,7 +953,12 @@
   canvasViewport.addEventListener('pointerdown', (e) => {
     if (!activePlanId) return;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
-    if (activePointers.size === 0 && e.target && e.target.closest && e.target.closest('.fp-pin')) {
+    if (
+      activePointers.size === 0 &&
+      e.target &&
+      e.target.closest &&
+      e.target.closest('.fp-pin, .fp-mode-banner')
+    ) {
       return;
     }
 
@@ -678,7 +1000,7 @@
         const rect = canvasViewport.getBoundingClientRect();
         const midX = (p1.x + p2.x) / 2 - rect.left;
         const midY = (p1.y + p2.y) / 2 - rect.top;
-        const nextScale = clamp(pinchStartScale * (dist / pinchStartDist), MIN_ZOOM, MAX_ZOOM);
+        const nextScale = clamp(pinchStartScale * (dist / pinchStartDist), getMinZoom(), MAX_ZOOM);
         const ratio = nextScale / pinchStartScale;
         panX = midX - (pinchStartMidX - pinchStartPanX) * ratio;
         panY = midY - (pinchStartMidY - pinchStartPanY) * ratio;
@@ -759,8 +1081,13 @@
       didDrag = false;
       return;
     }
-    if (e.target && e.target.closest && e.target.closest('.fp-pin')) {
+    if (e.target && e.target.closest && e.target.closest('.fp-pin, .fp-mode-banner')) {
       return;
+    }
+
+    resetKbCrosshair();
+    if (mode !== 'pan') {
+      updateModeBannerText();
     }
 
     const rect = imageWrapper.getBoundingClientRect();
@@ -786,6 +1113,84 @@
       placeExistingDefectPin(pendingDefectId, activePlanId, x, y);
     } else {
       selectDefect(null);
+    }
+  });
+
+  function isAnyDialogOpen() {
+    return Boolean(
+      (uploadModal && uploadModal.open) ||
+        (createDialog && createDialog.open) ||
+        (deleteDialog && deleteDialog.open)
+    );
+  }
+
+  canvasViewport.addEventListener('keydown', (e) => {
+    if (!activePlanId || isAnyDialogOpen()) return;
+    if (e.ctrlKey || e.metaKey || e.altKey) return;
+    if (
+      e.target !== canvasViewport &&
+      e.target &&
+      e.target.closest &&
+      e.target.closest('button, input, select, textarea, a')
+    ) {
+      return;
+    }
+
+    if (e.key === '+' || e.key === '=') {
+      e.preventDefault();
+      zoomAt(ZOOM_STEP);
+      return;
+    }
+    if (e.key === '-' || e.key === '_') {
+      e.preventDefault();
+      zoomAt(1 / ZOOM_STEP);
+      return;
+    }
+    if (e.key === '0') {
+      e.preventDefault();
+      resetView();
+      return;
+    }
+
+    const isArrow =
+      e.key === 'ArrowUp' ||
+      e.key === 'ArrowDown' ||
+      e.key === 'ArrowLeft' ||
+      e.key === 'ArrowRight';
+
+    if (isArrow) {
+      e.preventDefault();
+      if (mode === 'pan') {
+        const panStep = e.shiftKey ? 16 : 48;
+        if (e.key === 'ArrowUp') panY += panStep;
+        else if (e.key === 'ArrowDown') panY -= panStep;
+        else if (e.key === 'ArrowLeft') panX += panStep;
+        else if (e.key === 'ArrowRight') panX -= panStep;
+        applyTransform();
+        return;
+      }
+
+      if (mode === 'create-pin' || mode === 'move-pin' || mode === 'place-existing') {
+        const cursorStep = e.shiftKey ? 0.008 : 0.03;
+        kbCursor.active = true;
+        if (e.key === 'ArrowUp') kbCursor.y = clamp(kbCursor.y - cursorStep, 0, 1);
+        else if (e.key === 'ArrowDown') kbCursor.y = clamp(kbCursor.y + cursorStep, 0, 1);
+        else if (e.key === 'ArrowLeft') kbCursor.x = clamp(kbCursor.x - cursorStep, 0, 1);
+        else if (e.key === 'ArrowRight') kbCursor.x = clamp(kbCursor.x + cursorStep, 0, 1);
+        renderKbCrosshair();
+        updateModeBannerText();
+      }
+      return;
+    }
+
+    if ((e.key === 'Enter' || e.key === ' ') && kbCursor.active) {
+      if (mode === 'create-pin') {
+        e.preventDefault();
+        openCreateDefectDialog(kbCursor.x, kbCursor.y);
+      } else if ((mode === 'move-pin' || mode === 'place-existing') && pendingDefectId) {
+        e.preventDefault();
+        placeExistingDefectPin(pendingDefectId, activePlanId, kbCursor.x, kbCursor.y);
+      }
     }
   });
 
@@ -931,7 +1336,8 @@
         delBtn.type = 'button';
         delBtn.className = 'fp-plan-delete';
         delBtn.textContent = '×';
-        delBtn.title = 'Delete floor plan';
+        delBtn.title = isOfflineSnapshot ? 'Unavailable offline (read-only)' : 'Delete floor plan';
+        delBtn.disabled = isOfflineSnapshot;
         delBtn.setAttribute('aria-label', 'Delete floor plan ' + (plan.name || '#' + planId));
         delBtn.addEventListener('click', (e) => {
           e.stopPropagation();
@@ -955,8 +1361,13 @@
       if (canvasEmpty) canvasEmpty.classList.remove('is-hidden');
       if (planImage) planImage.removeAttribute('src');
       if (pinsLayer) pinsLayer.replaceChildren();
+      scale = 1;
+      panX = 0;
+      panY = 0;
+      applyTransform();
       selectDefect(null);
       renderPlanList();
+      renderUnpinnedSelect();
       return;
     }
 
@@ -988,6 +1399,7 @@
 
     renderPlanList();
     renderPins();
+    renderUnpinnedSelect();
   }
 
   if (planSearchInput) {
@@ -1201,7 +1613,7 @@
 
   function renderInspectorRoleActions(defect) {
     if (!inspectorRoleActions) return;
-    if (!defect || isViewer) {
+    if (!defect || isViewer || isOfflineSnapshot) {
       inspectorRoleActions.classList.add('is-hidden');
       return;
     }
@@ -1221,7 +1633,7 @@
   }
 
   async function handleInspectorStatusAction(nextStatus) {
-    if (!selectedDefectId || isViewer) return;
+    if (!selectedDefectId || isViewer || isOfflineSnapshot) return;
     const id = selectedDefectId;
     const buttons = [
       fpActionStartWork,
@@ -1286,7 +1698,7 @@
 
   if (inspectorUnpinBtn) {
     inspectorUnpinBtn.addEventListener('click', async () => {
-      if (!selectedDefectId) return;
+      if (!selectedDefectId || isOfflineSnapshot) return;
       const id = selectedDefectId;
       inspectorUnpinBtn.disabled = true;
       try {
@@ -1303,6 +1715,7 @@
         selectDefect(null);
         renderPlanList();
         renderPins();
+        renderUnpinnedSelect();
         showToast('Defect ' + formatRef(id) + ' unpinned.', 'info');
       } catch (err) {
         const msg = (err && err.message) || 'Unable to unpin defect.';
@@ -1347,11 +1760,47 @@
       setMode('pan');
       clearUrlQuery();
       renderPlanList();
+      renderUnpinnedSelect();
       selectDefect(Number(updated.id));
       showToast('Defect ' + formatRef(updated.id) + ' pinned on floor plan.', 'success');
     } catch (err) {
       const msg = (err && err.message) || 'Unable to save pin location.';
       showToast(msg, 'error');
+    }
+  }
+
+  function getCreateDraftKey() {
+    return activePlanId ? 'fp_create:' + activePlanId : '';
+  }
+
+  function hasCreateDraftContent(draft) {
+    if (!draft || typeof draft !== 'object') return false;
+    return Boolean(
+      (draft.title && String(draft.title).trim()) ||
+        (draft.location && String(draft.location).trim()) ||
+        (draft.description && String(draft.description).trim()) ||
+        (draft.assignee && String(draft.assignee).trim()) ||
+        (draft.category && draft.category !== 'General') ||
+        (draft.priority && draft.priority !== 'Medium')
+    );
+  }
+
+  function saveCreateDraft() {
+    const key = getCreateDraftKey();
+    if (!key) return;
+    const store = getDraftStore();
+    const data = {
+      title: createTitle ? createTitle.value : '',
+      location: createLocation ? createLocation.value : '',
+      category: createCategory ? createCategory.value : 'General',
+      priority: createPriority ? createPriority.value : 'Medium',
+      assignee: createAssignee ? createAssignee.value : '',
+      description: createDescription ? createDescription.value : '',
+    };
+    if (hasCreateDraftContent(data)) {
+      store.save(key, data);
+    } else {
+      store.clear(key);
     }
   }
 
@@ -1374,9 +1823,34 @@
     if (createAssignee) {
       createAssignee.value = '';
     }
+
+    const key = getCreateDraftKey();
+    const draft = key ? getDraftStore().load(key) : null;
+    const restored = hasCreateDraftContent(draft);
+    if (restored) {
+      if (createTitle && typeof draft.title === 'string') {
+        createTitle.value = draft.title;
+      }
+      if (createLocation && typeof draft.location === 'string' && draft.location) {
+        createLocation.value = draft.location;
+      }
+      if (createCategory && typeof draft.category === 'string' && draft.category) {
+        createCategory.value = draft.category;
+      }
+      if (createPriority && typeof draft.priority === 'string' && draft.priority) {
+        createPriority.value = draft.priority;
+      }
+      if (createAssignee && typeof draft.assignee === 'string') {
+        createAssignee.value = draft.assignee;
+      }
+      if (createDescription && typeof draft.description === 'string') {
+        createDescription.value = draft.description;
+      }
+    }
+
     if (createCoords) {
-      createCoords.textContent =
-        'Pin at ' + Math.round(x * 100) + '% , ' + Math.round(y * 100) + '%';
+      const baseCoords = 'Pin at ' + Math.round(x * 100) + '%, ' + Math.round(y * 100) + '%';
+      createCoords.textContent = restored ? baseCoords + ' · Draft restored' : baseCoords;
     }
 
     createDialog.showModal();
@@ -1399,6 +1873,14 @@
   }
 
   if (createForm) {
+    const onCreateFieldChange = () => {
+      if (createDialog && createDialog.open) {
+        saveCreateDraft();
+      }
+    };
+    createForm.addEventListener('input', onCreateFieldChange);
+    createForm.addEventListener('change', onCreateFieldChange);
+
     createForm.addEventListener('submit', async (e) => {
       e.preventDefault();
       if (!activePlanId || !pendingCoords) return;
@@ -1429,10 +1911,15 @@
         });
         const created = data && data.defect ? data.defect : null;
         if (created) {
+          const key = getCreateDraftKey();
+          if (key) {
+            getDraftStore().clear(key);
+          }
           upsertDefect(created);
           closeCreateDefectDialog();
           setMode('pan');
           renderPlanList();
+          renderUnpinnedSelect();
           selectDefect(Number(created.id));
           showToast('Defect ' + formatRef(created.id) + ' created and pinned.', 'success');
         }
@@ -1450,6 +1937,10 @@
   // 12. Delete Floor Plan Dialog
   // ---------------------------------------------------------------------------
   function openDeletePlanDialog(planId) {
+    if (isOfflineSnapshot) {
+      showToast('Offline snapshot is read-only. Reconnect to delete floor plans.', 'info');
+      return;
+    }
     const plan = plansById.get(Number(planId));
     if (!plan || !deleteDialog) return;
     deletingPlanId = Number(plan.id);
@@ -1505,6 +1996,7 @@
           }
         } else {
           renderPlanList();
+          renderUnpinnedSelect();
         }
         showToast('Floor plan deleted.', 'info');
       } catch (err) {
@@ -1520,54 +2012,123 @@
   // ---------------------------------------------------------------------------
   // 13. Initial Load & URL Query Handling
   // ---------------------------------------------------------------------------
+  function getSnapshotKey() {
+    const user = (document.body && document.body.dataset.userUsername) || 'anon';
+    const switcher = document.getElementById('project-switcher');
+    const project = (switcher && switcher.value) || 'default';
+    return 'floor_plans:' + user + ':' + project;
+  }
+
+  function setReadOnlyOfflineState(readOnly) {
+    isOfflineSnapshot = Boolean(readOnly);
+    if (isOfflineSnapshot && mode !== 'pan') {
+      setMode('pan');
+    }
+    const mutationBtns = [
+      toggleUploadBtn,
+      emptyUploadBtn,
+      pinModeBtn,
+      inspectorMoveBtn,
+      inspectorUnpinBtn,
+      fpActionStartWork,
+      fpActionSubmitReview,
+      fpActionVerifyResolve,
+      fpActionReopenReject,
+    ].filter(Boolean);
+    for (const btn of mutationBtns) {
+      btn.disabled = isOfflineSnapshot;
+    }
+    if (unpinnedSelect) {
+      const unpinned = defects.filter((d) => !(Number(d.floor_plan_id) > 0));
+      unpinnedSelect.disabled = isOfflineSnapshot || unpinned.length === 0 || !activePlanId;
+    }
+  }
+
+  function applyLoadedData(loadedPlans, loadedDefects, opts) {
+    const readOnly = Boolean(opts && opts.readOnly);
+    setReadOnlyOfflineState(readOnly);
+
+    plans = Array.isArray(loadedPlans) ? loadedPlans : [];
+    plansById.clear();
+    for (const p of plans) {
+      plansById.set(Number(p.id), p);
+    }
+
+    defects = Array.isArray(loadedDefects) ? loadedDefects : [];
+    defectsById.clear();
+    for (const d of defects) {
+      defectsById.set(Number(d.id), d);
+    }
+
+    renderUnpinnedSelect();
+
+    const params = new URLSearchParams(window.location.search);
+    const queryPlanId = Number(params.get('plan') || 0);
+    const queryDefectId = Number(params.get('defect') || 0);
+    const pinDefectId = Number(params.get('pinDefect') || 0);
+
+    if (queryPlanId > 0 && plansById.has(queryPlanId)) {
+      selectPlan(queryPlanId, { keepSelection: true });
+    } else if (plans.length > 0) {
+      selectPlan(Number(plans[0].id), { keepSelection: true });
+    } else {
+      selectPlan(null);
+    }
+
+    if (!readOnly && isInspector && pinDefectId > 0 && defectsById.has(pinDefectId)) {
+      setMode('place-existing', pinDefectId);
+      if (plans.length === 0) {
+        setUploadPanelOpen(true, true);
+        showToast('Upload a floor plan first, then click where to pin defect ' + formatRef(pinDefectId) + '.', 'info');
+      }
+    } else if (queryDefectId > 0 && defectsById.has(queryDefectId)) {
+      const target = defectsById.get(queryDefectId);
+      if (Number(target.floor_plan_id) > 0 && plansById.has(Number(target.floor_plan_id))) {
+        if (activePlanId !== Number(target.floor_plan_id)) {
+          selectPlan(Number(target.floor_plan_id), { keepSelection: true });
+        }
+        selectDefect(queryDefectId);
+      }
+    }
+  }
+
   async function loadData() {
+    const snapshotKey = getSnapshotKey();
+    const si = getSiteInspect();
+    const store = si && si.snapshotStore ? si.snapshotStore : null;
+
     try {
       const [plansData, defectsData] = await Promise.all([
         apiFetch('/api/floor-plans'),
-        apiFetch('/api/defects'),
+        apiFetch('/api/defects?limit=500'),
       ]);
 
-      plans = (plansData && plansData.floor_plans) || [];
-      plansById.clear();
-      for (const p of plans) {
-        plansById.set(Number(p.id), p);
+      const loadedPlans = (plansData && plansData.floor_plans) || [];
+      const loadedDefects = (defectsData && defectsData.defects) || [];
+
+      if (store && typeof store.save === 'function') {
+        store.save(snapshotKey, {
+          plans: loadedPlans,
+          defects: loadedDefects,
+        });
       }
 
-      defects = (defectsData && defectsData.defects) || [];
-      defectsById.clear();
-      for (const d of defects) {
-        defectsById.set(Number(d.id), d);
-      }
-
-      const params = new URLSearchParams(window.location.search);
-      const queryPlanId = Number(params.get('plan') || 0);
-      const queryDefectId = Number(params.get('defect') || 0);
-      const pinDefectId = Number(params.get('pinDefect') || 0);
-
-      if (queryPlanId > 0 && plansById.has(queryPlanId)) {
-        selectPlan(queryPlanId, { keepSelection: true });
-      } else if (plans.length > 0) {
-        selectPlan(Number(plans[0].id), { keepSelection: true });
-      } else {
-        selectPlan(null);
-      }
-
-      if (isInspector && pinDefectId > 0 && defectsById.has(pinDefectId)) {
-        setMode('place-existing', pinDefectId);
-        if (plans.length === 0) {
-          setUploadPanelOpen(true, true);
-          showToast('Upload a floor plan first, then click where to pin defect ' + formatRef(pinDefectId) + '.', 'info');
-        }
-      } else if (queryDefectId > 0 && defectsById.has(queryDefectId)) {
-        const target = defectsById.get(queryDefectId);
-        if (Number(target.floor_plan_id) > 0 && plansById.has(Number(target.floor_plan_id))) {
-          if (activePlanId !== Number(target.floor_plan_id)) {
-            selectPlan(Number(target.floor_plan_id), { keepSelection: true });
-          }
-          selectDefect(queryDefectId);
-        }
-      }
+      applyLoadedData(loadedPlans, loadedDefects, { readOnly: false });
     } catch (err) {
+      const snap = isNetworkError(err) && store && typeof store.load === 'function'
+        ? store.load(snapshotKey)
+        : null;
+
+      if (snap && snap.data && typeof snap.data === 'object') {
+        applyLoadedData(snap.data.plans || [], snap.data.defects || [], { readOnly: true });
+        const timeText = formatShortTime(snap.savedAt);
+        const offlineMsg = timeText
+          ? 'Offline — showing cached floor plan snapshot from ' + timeText + ' (read-only).'
+          : 'Offline — showing cached floor plan snapshot (read-only).';
+        showToast(offlineMsg, 'info');
+        return;
+      }
+
       const msg = (err && err.message) || 'Unable to load floor plans.';
       showToast(msg, 'error');
       if (planListEl) {
@@ -1578,6 +2139,12 @@
       }
     }
   }
+
+  window.addEventListener('online', () => {
+    if (isOfflineSnapshot) {
+      loadData();
+    }
+  });
 
   function formatTeamUserLabel(user) {
     const name = (user && user.display_name ? String(user.display_name) : '').trim();
